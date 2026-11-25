@@ -86,25 +86,9 @@ int Sysdeps<AnonAllocate>::operator()(size_t size, void **pointer) {
     if (error)
         return error;
 
-    VmoOp op{};
-    op.tag = VmoOp::Tag::VmoOp_MapIntoProc;
-    op.map_into_proc.vaddr = 0;
-    op.map_into_proc.len = size;
-    op.map_into_proc.vm_flags =
-        VM_FLAG_USER | VM_FLAG_WRITE;
-
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_Vmo;
-    inv.vmo._0 = op;
-
-    SyscallResult result = sys_invoke(vmo, &inv);
+    error = map_vmo(vmo, nullptr, size, PROT_READ | PROT_WRITE, pointer);
     ::sys_close(vmo);
-
-    if (result.error != SysError::Success)
-        return map_error(result.error);
-
-    *pointer = reinterpret_cast<void *>(result.value);
-    return 0;
+    return error;
 }
 
 int Sysdeps<AnonFree>::operator()(void *pointer, size_t size) {
@@ -148,6 +132,14 @@ int Sysdeps<VmMap>::operator()(
     if ((flags & MAP_FIXED) && !hint)
         return EINVAL;
 
+    if (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC))
+        return EINVAL;
+    const int sharing = flags & (MAP_PRIVATE | MAP_SHARED);
+    if (sharing != MAP_PRIVATE && sharing != MAP_SHARED)
+        return EINVAL;
+    if ((flags & MAP_FIXED) && (reinterpret_cast<uintptr_t>(hint) & 0xfff))
+        return EINVAL;
+
     const bool anonymous = flags & MAP_ANONYMOUS;
 
     if (anonymous && offset != 0)
@@ -171,7 +163,9 @@ int Sysdeps<VmMap>::operator()(
             return EBADF;
 
         FileOp file_op{};
-        file_op.tag = FileOp::Tag::FileOp_GetVmo;
+        file_op.tag = FileOp::Tag::FileOp_GetPrivateVmo;
+        file_op.get_private_vmo.offset = static_cast<uintptr_t>(offset);
+        file_op.get_private_vmo.len = size;
 
         Invocation file_inv{};
         file_inv.tag = Invocation::Tag::Invocation_File;
@@ -184,48 +178,9 @@ int Sysdeps<VmMap>::operator()(
         vmo = result.value;
     }
 
-    // create a vmo representing the requested file range.
-    if (!anonymous && offset != 0) {
-        VmoOp clone_op{};
-        clone_op.tag = VmoOp::Tag::VmoOp_Clone;
-        clone_op.clone.offset = static_cast<uintptr_t>(offset);
-        clone_op.clone.len = size;
-
-        Invocation clone_inv{};
-        clone_inv.tag = Invocation::Tag::Invocation_Vmo;
-        clone_inv.vmo._0 = clone_op;
-
-        SyscallResult result = sys_invoke(vmo, &clone_inv);
-        ::sys_close(vmo);
-
-        if (result.error != SysError::Success)
-            return map_error(result.error);
-
-        vmo = result.value;
-    }
-
-    VmoOp map_op{};
-    map_op.tag = VmoOp::Tag::VmoOp_MapIntoProc;
-    // Non-fixed hints are advisory. MapIntoProc-at currently has replacement
-    // semantics, so only pass an address when replacement was requested.
-    map_op.map_into_proc.vaddr =
-        (flags & MAP_FIXED) ? reinterpret_cast<uintptr_t>(hint) : 0;
-    map_op.map_into_proc.len = size;
-    map_op.map_into_proc.vm_flags = convert_prot(prot);
-
-    Invocation map_inv{};
-    map_inv.tag = Invocation::Tag::Invocation_Vmo;
-    map_inv.vmo._0 = map_op;
-
-    SyscallResult result = sys_invoke(vmo, &map_inv);
-
+    int error = map_vmo(vmo, (flags & MAP_FIXED) ? hint : nullptr, size, prot, out);
     ::sys_close(vmo);
-
-    if (result.error != SysError::Success)
-        return map_error(result.error);
-
-    *out = reinterpret_cast<void *>(result.value);
-    return 0;
+    return error;
 }
 
 int Sysdeps<VmUnmap>::operator()(void *pointer, size_t size) {
@@ -234,6 +189,8 @@ int Sysdeps<VmUnmap>::operator()(void *pointer, size_t size) {
 
 int Sysdeps<VmProtect>::operator()(void *pointer, size_t size, int prot) {
     ensure_handles();
+    if (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC))
+        return EINVAL;
     ProcOp::ProcOp_Mprotect_Body mprot_body;
     mprot_body.vaddr = reinterpret_cast<uintptr_t>(pointer);
     mprot_body.len = size;

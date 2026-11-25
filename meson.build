@@ -291,6 +291,11 @@ elif host_machine.system() == 'zinnia'
 	internal_conf.set10('MLIBC_MAP_FILE_WINDOWS', true)
 	subdir('sysdeps/zinnia')
 elif host_machine.system() == 'vespertine'
+    # The bare-metal clang driver ignores -shared. Pass it directly to lld.
+    if not headers_only and get_option('default_library') != 'static'
+        mlibc_link_args += ['-Wl,-shared']
+        add_project_link_arguments('-Wl,-Bdynamic', language: ['c', 'cpp'])
+    endif
 	rtld_include_dirs += include_directories('sysdeps/vespertine/include')
 	libc_include_dirs += include_directories('sysdeps/vespertine/include')
 	internal_conf.set10('MLIBC_MAP_DSO_SEGMENTS', true)

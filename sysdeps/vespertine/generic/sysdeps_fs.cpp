@@ -367,6 +367,18 @@ int Sysdeps<Dup2>::operator()(int fd, int flags, int newfd) {
 int Sysdeps<Close>::operator()(int fd) {
     return close_fd_slot(fd);
 }
+
+#ifdef MLIBC_BUILDING_RTLD
+static bool is_system_libc_path(const char *path) {
+    constexpr char expected[] = "/System/Libraries/libc.so";
+    for (size_t i = 0; i < sizeof(expected); ++i) {
+        if (path[i] != expected[i])
+            return false;
+    }
+    return true;
+}
+#endif
+
 int Sysdeps<Open>::operator()(
         const char *path,
         int flags,
@@ -378,6 +390,24 @@ int Sysdeps<Open>::operator()(
     if (!path || !*path || !fd)
         return EINVAL;
     
+#ifdef MLIBC_BUILDING_RTLD
+    // Give the loader a disposable handle and keep the startup grant alive.
+    if (flags == O_RDONLY && is_system_libc_path(path)) {
+        if (HandleID libc = find_capability(CAP_LIBC)) {
+            Invocation inv{};
+            inv.tag = Invocation::Tag::Invocation_Proc;
+            inv.proc._0.tag = ProcOp::Tag::ProcOp_InsertHandle;
+            inv.proc._0.insert_handle.source_handle = libc;
+            inv.proc._0.insert_handle.rights = AccessRights::READ | AccessRights::EXECUTE;
+
+            SyscallResult result = ::sys_invoke(g_self_handle, &inv);
+            if (result.error != SysError::Success)
+                return map_error(result.error);
+            return install_fd(result.value, fd);
+        }
+    }
+#endif
+
     char local_path[256];
     size_t length = strlen(path);
     
@@ -399,7 +429,15 @@ int Sysdeps<Open>::operator()(
         requested_rights = AccessRights::LIST | AccessRights::TRAVERSE;
 
     HandleID file_handle;
-    int resolve_error = resolve_path(local_path, requested_rights, &file_handle);
+    int resolve_error;
+    if (!(flags & O_DIRECTORY) && (flags & O_ACCMODE) == O_RDONLY) {
+        // Preserve execute authority for private mappings of executable files.
+        resolve_error = resolve_path(local_path, requested_rights | AccessRights::EXECUTE, &file_handle);
+        if (resolve_error == EACCES)
+            resolve_error = resolve_path(local_path, requested_rights, &file_handle);
+    } else {
+        resolve_error = resolve_path(local_path, requested_rights, &file_handle);
+    }
     
     if (!resolve_error) {
         // O_CREAT | O_EXCL must fail when the file already exists.
@@ -542,6 +580,20 @@ int Sysdeps<Chdir>::operator()(const char *path) {
         ::sys_close(g_cwd_handle);
     g_cwd_handle = next;
     return 0;
+}
+
+int Sysdeps<Fsync>::operator()(int fd) {
+    ensure_handles();
+    if (fd < 0 || static_cast<size_t>(fd) >= g_fd_table.capacity || !g_fd_table.entries[fd])
+        return EBADF;
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_File;
+    inv.file._0.tag = FileOp::Tag::FileOp_Sync;
+    return map_error(sys_invoke(g_fd_table.entries[fd], &inv).error);
+}
+
+int Sysdeps<Fdatasync>::operator()(int fd) {
+    return Sysdeps<Fsync>()(fd);
 }
 
 int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {

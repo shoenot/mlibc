@@ -24,7 +24,7 @@ int Sysdeps<TcbSet>::operator()(void *tcb) {
 }
 
 int Sysdeps<FutexWait>::operator()(int *pointer, int expected, const struct timespec *time) {
-    (void)time;
+    if (time) return ENOTSUP;
     SyscallResult res = ::sys_futex_wait(reinterpret_cast<uintptr_t>(pointer), expected);
     return map_error(res.error);
 }

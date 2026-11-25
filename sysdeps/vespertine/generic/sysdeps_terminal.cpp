@@ -63,22 +63,15 @@ int Sysdeps<Tcgetwinsize>::operator()(int fd, struct winsize *winsz) {
     SysError e = ctrl_send(g_term_ctrl, cmd);
     if (e != SysError::Success) return map_error(e);
 
-    // terminal responds with send_packet::<(u32, u32)> — cols then rows
-    struct TerminalWinSize {
-        uint16_t rows;
-        uint16_t cols;
-        uint16_t xpixel;
-        uint16_t ypixel;
-    } size{};
-    
+    WinSize size{};
     e = ctrl_recv(g_term_ctrl, &size);
     if (e != SysError::Success)
         return map_error(e);
     
-    winsz->ws_row = size.rows;
-    winsz->ws_col = size.cols;
-    winsz->ws_xpixel = size.xpixel;
-    winsz->ws_ypixel = size.ypixel;
+    winsz->ws_row = size.ws_row;
+    winsz->ws_col = size.ws_col;
+    winsz->ws_xpixel = size.ws_xpixel;
+    winsz->ws_ypixel = size.ws_ypixel;
 
     return 0;
 }
@@ -92,42 +85,11 @@ int Sysdeps<Isatty>::operator()(int fd) {
 }
 
 int Sysdeps<Ioctl>::operator()(int fd, unsigned long request, void *arg, int *result) {
-    (void)fd;
-    ensure_handles();
-
-    if (request == TIOCGWINSZ) {
-        struct winsize *winsz = static_cast<struct winsize *>(arg);
-        uintptr_t g_term_ctrl = find_capability(CAP_APP_TERMCTRL);
-        if (g_term_ctrl == 0) return ENOTTY;
-
-        TermCommand cmd{};
-        cmd.tag = TermCommand::Tag::TermCommand_GetWindowSize;
-
-        SysError e = ctrl_send(g_term_ctrl, cmd);
-        if (e != SysError::Success) return map_error(e);
-
-        // terminal responds with send_packet::<(u32, u32)> — cols then rows
-        struct TerminalWinSize {
-            uint16_t rows;
-            uint16_t cols;
-            uint16_t xpixel;
-            uint16_t ypixel;
-        } size{};
-        
-        e = ctrl_recv(g_term_ctrl, &size);
-        if (e != SysError::Success)
-            return map_error(e);
-        
-        winsz->ws_row = size.rows;
-        winsz->ws_col = size.cols;
-        winsz->ws_xpixel = size.xpixel;
-        winsz->ws_ypixel = size.ypixel;
-
-        return 0;
-    }
-
-    return ENOSYS;
+    if (request != TIOCGWINSZ) return ENOTSUP;
+    if (!arg) return EFAULT;
+    int error = Sysdeps<Tcgetwinsize>()(fd, static_cast<struct winsize *>(arg));
+    if (!error) *result = 0;
+    return error;
 }
-
 
 } // namespace mlibc

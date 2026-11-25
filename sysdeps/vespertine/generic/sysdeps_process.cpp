@@ -2,14 +2,27 @@
 
 namespace mlibc {
 
-uid_t Sysdeps<GetUid>::operator()() {
+static ProcInfo self_info() {
     ensure_handles();
-    return 0;
+    ProcInfo info{};
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_Proc;
+    inv.proc._0.tag = ProcOp::Tag::ProcOp_GetInfo;
+    inv.proc._0.get_info.info_ptr = reinterpret_cast<uintptr_t>(&info);
+    __ensure(sys_invoke(g_self_handle, &inv).error == SysError::Success);
+    return info;
+}
+
+pid_t Sysdeps<GetPid>::operator()() {
+    return self_info().pid;
+}
+
+uid_t Sysdeps<GetUid>::operator()() {
+    return self_info().user;
 }
 
 uid_t Sysdeps<GetEuid>::operator()() {
-    ensure_handles();
-    return 0;
+    return self_info().user;
 }
 
 gid_t Sysdeps<GetGid>::operator()() {

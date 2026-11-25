@@ -22,12 +22,23 @@ int map_error(SysError err) {
         case SysError::Success:         return 0;
         case SysError::OutOfMemory:     return ENOMEM;
         case SysError::PoolExhausted:   return ENOMEM;
-        case SysError::BadAddress:      return ENOENT;
+        case SysError::BadAddress:      return EFAULT;
         case SysError::InvalidHandle:   return EBADF;
         case SysError::AccessDenied:    return EACCES;
         case SysError::InvalidArgument: return EINVAL;
         case SysError::WouldBlock:      return EAGAIN;
-        default:                        return ENOSYS;
+        case SysError::InvalidPointer: return EFAULT;
+        case SysError::NotFound: return ENOENT;
+        case SysError::NotMapped: return ENOMEM;
+        case SysError::NoSpace: return ENOSPC;
+        case SysError::Io: return EIO;
+        case SysError::NameTooLong: return ENAMETOOLONG;
+        case SysError::InvalidEncoding: return EILSEQ;
+        case SysError::UnsupportedOperation: return ENOTSUP;
+        case SysError::UnknownSyscall: return ENOSYS;
+        case SysError::ThreadSpawnFail: return EAGAIN;
+        case SysError::BufferFull: return ENOBUFS;
+        default: return EIO;
     }
 }
 

@@ -21,11 +21,32 @@ constexpr static const uintptr_t TAG_ARG_FILE_1 = 4097;
 using CapabilityID = uintptr_t;
 
 constexpr static const CapabilityID CAP_LOGGER = 8192;
+
 constexpr static const CapabilityID CAP_CLOCK = 8193;
+
 constexpr static const CapabilityID CAP_PROCMAN = 8194;
+
 constexpr static const CapabilityID CAP_SOCKFAC = 8195;
 
+constexpr static const CapabilityID CAP_PORTAL_FACTORY = 8196;
+
+constexpr static const CapabilityID CAP_FRAMEBUFFER = 8197;
+
+constexpr static const CapabilityID CAP_LOG_READER = 8198;
+
+constexpr static const CapabilityID CAP_SERIAL_WRITE = 8199;
+
+constexpr static const CapabilityID CAP_LIBC = 8200;
+
+constexpr static const CapabilityID CAP_LAUNCHER_CONNECT = 8448;
+
+constexpr static const CapabilityID CAP_VREG_CONNECT = 8449;
+
+constexpr static const CapabilityID CAP_AUTH_CONNECT = 8450;
+
 constexpr static const CapabilityID CAP_APP_TERMCTRL = 12288;
+
+constexpr static const UserID SYSTEM_USER = 0;
 
 struct CapabilityGrant {
     HandleID id;
@@ -80,6 +101,7 @@ enum class PacketType : uint32_t {
     RecordPresentation = 1002,
     StreamEnd = 1003,
     ShellError = 1004,
+    StreamIntent = 1005,
 };
 
 enum class SysError : size_t {
@@ -97,6 +119,9 @@ enum class SysError : size_t {
     NameTooLong = 28,
     InvalidEncoding = 29,
     NotMapped = 30,
+    NotFound = 31,
+    Io = 32,
+    NoSpace = 33,
     UnknownSyscall = 41,
     ThreadSpawnFail = 50,
 };
@@ -131,25 +156,21 @@ struct FileStat {
     int64_t ctime_nsec;
 };
 
-enum class ProcessExitKind : uint32_t {
-    Running = 0,
-    Exited = 1,
-    Killed = 2,
-    Faulted = 3,
-};
+enum class ProcState { Running, Terminating, Terminated, Suspended };
+enum class ProcTermReason { None, Exited, Terminated, Faulted };
 
-struct ProcessExitInfo {
-    ProcessExitKind kind;
-    uint32_t code;
-    uint64_t detail;
-};
-
-struct ProcStatus {
+struct ProcInfo {
     uintptr_t pid;
     UserID user;
+    uint16_t name_len;
+    uint16_t reserved;
+    uint8_t name[128];
+    ProcState state;
     uintptr_t active_threads;
-    bool is_terminated;
     uintptr_t memory_usage;
+    ProcTermReason term_reason;
+    uint32_t term_code;
+    uintptr_t term_detail;
 };
 
 struct WaitItem {
@@ -173,8 +194,6 @@ enum class ThreadOp {
   ThreadOp_Join,
   ThreadOp_GetID,
 };
-
-using HandleID = uintptr_t;
 
 struct ChannelOp {
   enum class Tag {
@@ -275,6 +294,8 @@ struct FileOp {
     FileOp_GetVmo,
     FileOp_Seek,
     FileOp_Truncate,
+    FileOp_GetPrivateVmo,
+    FileOp_Sync,
   };
 
   struct FileOp_Read_Body {
@@ -302,6 +323,11 @@ struct FileOp {
     uintptr_t size;
   };
 
+  struct FileOp_GetPrivateVmo_Body {
+    uintptr_t offset;
+    uintptr_t len;
+  };
+
   Tag tag;
   union {
     FileOp_Read_Body read;
@@ -309,6 +335,7 @@ struct FileOp {
     FileOp_Stat_Body stat;
     FileOp_Seek_Body seek;
     FileOp_Truncate_Body truncate;
+    FileOp_GetPrivateVmo_Body get_private_vmo;
   };
 };
 
@@ -350,27 +377,22 @@ struct VmoOp {
 
 struct ProcOp {
   enum class Tag {
-    ProcOp_Kill,
-    ProcOp_GetStatus,
-    ProcOp_GetExitInfo,
-    ProcOp_Unmap,
+    ProcOp_Resume,
+    ProcOp_Terminate,
+    ProcOp_GetInfo,
     ProcOp_SpawnThread,
-    ProcOp_SetFsBase,
     ProcOp_InsertHandle,
+    ProcOp_SetFsBase,
+    ProcOp_Unmap,
     ProcOp_Mprotect,
   };
 
-  struct ProcOp_GetStatus_Body {
-    uintptr_t status_ptr;
+  struct ProcOp_Terminate_Body {
+    uint32_t reason;
   };
 
-  struct ProcOp_GetExitInfo_Body {
+  struct ProcOp_GetInfo_Body {
     uintptr_t info_ptr;
-  };
-
-  struct ProcOp_Unmap_Body {
-    uintptr_t vaddr;
-    uintptr_t len;
   };
 
   struct ProcOp_SpawnThread_Body {
@@ -380,13 +402,18 @@ struct ProcOp {
     uint8_t priority;
   };
 
+  struct ProcOp_InsertHandle_Body {
+    HandleID source_handle;
+    AccessRights rights;
+  };
+
   struct ProcOp_SetFsBase_Body {
     uintptr_t fs_base;
   };
 
-  struct ProcOp_InsertHandle_Body {
-    HandleID source_handle;
-    AccessRights rights;
+  struct ProcOp_Unmap_Body {
+    uintptr_t vaddr;
+    uintptr_t len;
   };
 
   struct ProcOp_Mprotect_Body {
@@ -397,22 +424,42 @@ struct ProcOp {
 
   Tag tag;
   union {
-    ProcOp_GetStatus_Body get_status;
-    ProcOp_GetExitInfo_Body get_exit_info;
-    ProcOp_Unmap_Body unmap;
+    ProcOp_Terminate_Body terminate;
+    ProcOp_GetInfo_Body get_info;
     ProcOp_SpawnThread_Body spawn_thread;
-    ProcOp_SetFsBase_Body set_fs_base;
     ProcOp_InsertHandle_Body insert_handle;
+    ProcOp_SetFsBase_Body set_fs_base;
+    ProcOp_Unmap_Body unmap;
     ProcOp_Mprotect_Body mprotect;
+  };
+};
+
+struct SpawnCredentials {
+  enum class Tag {
+    SpawnCredentials_Inherit,
+    SpawnCredentials_User,
+  };
+
+  struct SpawnCredentials_User_Body {
+    UserID user;
+  };
+
+  Tag tag;
+  union {
+    SpawnCredentials_User_Body user;
   };
 };
 
 struct ProcManOp {
   enum class Tag {
     ProcManOp_Spawn,
+    ProcManOp_List,
+    ProcManOp_Open,
   };
 
   struct ProcManOp_Spawn_Body {
+    uintptr_t name_ptr;
+    uintptr_t name_len;
     HandleID exec_handle;
     HandleID root_handle;
     AccessRights root_rights;
@@ -420,15 +467,29 @@ struct ProcManOp {
     AccessRights cwd_rights;
     HandleID source;
     HandleID sink;
+    SpawnCredentials credentials;
     uintptr_t capabilities_ptr;
     uintptr_t capabilities_len;
     uintptr_t args_buffer_ptr;
     uintptr_t args_buffer_len;
+    bool start_suspended;
+  };
+
+  struct ProcManOp_List_Body {
+    uintptr_t offset;
+    HandleID sink;
+  };
+
+  struct ProcManOp_Open_Body {
+    uintptr_t pid;
+    AccessRights rights;
   };
 
   Tag tag;
   union {
     ProcManOp_Spawn_Body spawn;
+    ProcManOp_List_Body list;
+    ProcManOp_Open_Body open;
   };
 };
 
@@ -541,6 +602,42 @@ struct SocketOp {
   };
 };
 
+struct PortalOp {
+  enum class Tag {
+    PortalOp_Create,
+    PortalOp_Offer,
+    PortalOp_Accept,
+    PortalOp_Revoke,
+  };
+
+  struct PortalOp_Create_Body {
+    CapabilityID capability;
+    AccessRights max_rights;
+  };
+
+  struct PortalOp_Offer_Body {
+    HandleID handle;
+    AccessRights max_rights;
+  };
+
+  struct PortalOp_Accept_Body {
+    uintptr_t offer_id;
+    AccessRights requested_rights;
+  };
+
+  struct PortalOp_Revoke_Body {
+    uintptr_t offer_id;
+  };
+
+  Tag tag;
+  union {
+    PortalOp_Create_Body create;
+    PortalOp_Offer_Body offer;
+    PortalOp_Accept_Body accept;
+    PortalOp_Revoke_Body revoke;
+  };
+};
+
 struct WaitOp {
   enum class Tag {
     WaitOp_One,
@@ -579,6 +676,7 @@ struct Invocation {
     Invocation_MemPool,
     Invocation_Clock,
     Invocation_Socket,
+    Invocation_Portal,
     Invocation_Wait,
   };
 
@@ -630,6 +728,10 @@ struct Invocation {
     SocketOp _0;
   };
 
+  struct Invocation_Portal_Body {
+    PortalOp _0;
+  };
+
   struct Invocation_Wait_Body {
     WaitOp _0;
   };
@@ -648,6 +750,7 @@ struct Invocation {
     Invocation_MemPool_Body mem_pool;
     Invocation_Clock_Body clock;
     Invocation_Socket_Body socket;
+    Invocation_Portal_Body portal;
     Invocation_Wait_Body wait;
   };
 };

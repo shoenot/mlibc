@@ -161,22 +161,16 @@ int resolve_path_from(const char *path, HandleID start, AccessRights rights, Han
     return 0;
 }
 
-int request_socket_factory(HandleID *factory) {
-    HandleID handle = find_capability(CAP_SOCKFAC);
-    if (handle) {
-        *factory = handle;
-        return 0;
-    }
-
+int request_service(const char *path, CapabilityID capability, AccessRights rights, HandleID *out) {
     HandleID broker;
-    int error = resolve_path("/System/Services/Socket", AccessRights::READ, &broker);
+    int error = resolve_path(path, AccessRights::READ, &broker);
     if (error)
         return error;
 
     BrokerOp broker_op{};
     broker_op.tag = BrokerOp::Tag::BrokerOp_Request;
-    broker_op.request.capability = CAP_SOCKFAC;
-    broker_op.request.requested_rights = AccessRights::CREATE;
+    broker_op.request.capability = capability;
+    broker_op.request.requested_rights = rights;
 
     Invocation invocation{};
     invocation.tag = Invocation::Tag::Invocation_Broker;
@@ -188,13 +182,15 @@ int request_socket_factory(HandleID *factory) {
     if (result.error != SysError::Success)
         return map_error(result.error);
 
-    *factory = result.value;
+    *out = result.value;
     return 0;
 }
 
 int create_socket_pair(HandleID *read_end, HandleID *write_end) {
     HandleID factory = 0;
-    int error = request_socket_factory(&factory);
+    const HandleID inherited = find_capability(CAP_SOCKFAC);
+    factory = inherited;
+    int error = inherited ? 0 : request_service("/System/Services/Socket", CAP_SOCKFAC, AccessRights::CREATE, &factory);
     if (error)
         return error;
 
@@ -209,7 +205,7 @@ int create_socket_pair(HandleID *read_end, HandleID *write_end) {
 
     SyscallResult result = ::sys_invoke(factory, &invocation);
 
-    if (!find_capability(CAP_SOCKFAC))
+    if (!inherited)
         ::sys_close(factory);
 
     if (result.error != SysError::Success)

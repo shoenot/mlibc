@@ -49,7 +49,7 @@ int resolve_path(const char *path, AccessRights rights, HandleID *handle);
 int resolve_path_from(const char *path, HandleID start, AccessRights rights, HandleID *handle);
 int resolve_parent(const char *path, AccessRights rights, HandleID *parent, const char **name, char *storage, size_t storage_size);
 HandleID find_capability(CapabilityID capability);
-int request_socket_factory(HandleID *factory);
+int request_service(const char *path, CapabilityID capability, AccessRights rights, HandleID *out);
 int create_socket_pair(HandleID *read_end, HandleID *write_end);
 int stat_handle(HandleID handle, struct stat *statbuf);
 int read_exact_handle(HandleID handle, void *buffer, size_t size, bool *eof);
