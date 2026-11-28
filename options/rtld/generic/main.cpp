@@ -234,6 +234,25 @@ extern "C" [[ gnu::visibility("default") ]] void *__rtld_allocateTcb() {
 	return tcb;
 }
 
+#ifdef __vespertine__
+extern "C" [[gnu::visibility("default")]] void __rtld_releaseTcb(Tcb *tcb) {
+	auto &allocator = getAllocator();
+	auto allocation = tcb->tlsAllocation;
+	auto base = reinterpret_cast<uintptr_t>(allocation);
+	auto size = tcb->tlsAllocationSize;
+	for (size_t i = 0; i < tcb->dtvSize; ++i) {
+		auto block = tcb->dtvPointers[i];
+		// Static TLS lives in the same allocation as the TCB.
+		if (block && reinterpret_cast<uintptr_t>(block) - base >= size)
+			allocator.free(block);
+	}
+	frg::destruct_n(allocator, tcb->dtvPointers, tcb->dtvSize);
+	frg::destruct(allocator, tcb->localKeys);
+	tcb->~Tcb();
+	allocator.free(allocation);
+}
+#endif
+
 extern "C" {
 	[[ gnu::visibility("hidden") ]] void dl_debug_state() {
 		// This function is used to signal changes in the debugging link map,

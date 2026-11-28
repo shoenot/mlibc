@@ -1425,6 +1425,10 @@ Tcb *allocateTcb() {
 
 	Tcb *tcb_ptr = new ((char *)tcbAddress) Tcb;
 	tcb_ptr->selfPointer = tcb_ptr;
+#ifdef __vespertine__
+	tcb_ptr->tlsAllocation = reinterpret_cast<void *>(allocation);
+	tcb_ptr->tlsAllocationSize = allocSize;
+#endif
 
 	tcb_ptr->stackCanary = __stack_chk_guard;
 	tcb_ptr->cancelBits = tcbCancelEnableBit;

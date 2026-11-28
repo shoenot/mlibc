@@ -24,6 +24,8 @@ rtld_include_dirs += inc
 
 libc_sources += files(
     'generic/entry.cpp',
+    'generic/sysdeps_pthread.cpp',
+    'generic/sysdeps_poll.cpp',
     'generic/syscall.cpp',
     'generic/sysdeps_common.cpp',
     'generic/sysdeps_thread.cpp',

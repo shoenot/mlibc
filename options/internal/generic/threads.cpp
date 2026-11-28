@@ -12,6 +12,7 @@
 #include <mlibc/time-helpers.hpp>
 
 extern "C" Tcb *__rtld_allocateTcb();
+extern "C" void __rtld_releaseTcb(Tcb *);
 
 namespace {
 
@@ -75,8 +76,7 @@ int thread_once(__mlibc_once *once, void (*func) (void)) {
 }
 
 int thread_create(struct __mlibc_thread_data **__restrict thread, const struct __mlibc_threadattr *__restrict attrp, void *entry, void *__restrict user_arg, bool returns_int) {
-	auto new_tcb = __rtld_allocateTcb();
-	pid_t tid;
+
 	struct __mlibc_threadattr attr = {};
 	if (!attrp)
 		thread_attr_init(&attr);
@@ -87,6 +87,22 @@ int thread_create(struct __mlibc_thread_data **__restrict thread, const struct _
 		mlibc::infoLogger() << "pthread_create(): cpuset is ignored!" << frg::endlog;
 	if (attr.__mlibc_sigmaskset)
 		mlibc::infoLogger() << "pthread_create(): sigmask is ignored!" << frg::endlog;
+
+	auto new_tcb = __rtld_allocateTcb();
+	new_tcb->returnValueType = returns_int ? TcbThreadReturnValue::Integer : TcbThreadReturnValue::Pointer;
+	new_tcb->isJoinable = (attr.__mlibc_detachstate == __MLIBC_THREAD_CREATE_JOINABLE);
+	__atomic_store_n(&new_tcb->cancelBits, 0, __ATOMIC_RELAXED);
+
+	if constexpr (IsImplemented<ManagedThreadCreate>) {
+		int ret = sysdep_or_panic<ManagedThreadCreate>(new_tcb, entry, user_arg,
+				attr.__mlibc_stackaddr, attr.__mlibc_stacksize, attr.__mlibc_guardsize);
+		if (ret) {
+			__rtld_releaseTcb(new_tcb);
+			return ret;
+		}
+		*thread = reinterpret_cast<struct __mlibc_thread_data *>(new_tcb);
+		return 0;
+	}
 
 	// TODO: due to alignment guarantees, the stackaddr and stacksize might change
 	// when the stack is allocated. Currently this isn't propagated to the TCB,
@@ -107,9 +123,7 @@ int thread_create(struct __mlibc_thread_data **__restrict thread, const struct _
 	}
 	new_tcb->stackSize = attr.__mlibc_stacksize;
 	new_tcb->guardSize = attr.__mlibc_guardsize;
-	new_tcb->returnValueType = (returns_int) ? TcbThreadReturnValue::Integer : TcbThreadReturnValue::Pointer;
-	new_tcb->isJoinable = (attr.__mlibc_detachstate == __MLIBC_THREAD_CREATE_JOINABLE);
-	__atomic_store_n(&new_tcb->cancelBits, 0, __ATOMIC_RELAXED);
+	pid_t tid;
 	sysdep_or_panic<Clone>(new_tcb, &tid, stack);
 	*thread = reinterpret_cast<struct __mlibc_thread_data *>(new_tcb);
 
@@ -122,19 +136,19 @@ int thread_create(struct __mlibc_thread_data **__restrict thread, const struct _
 int thread_join(struct __mlibc_thread_data *thread, void *ret) {
 	auto tcb = reinterpret_cast<Tcb *>(thread);
 
-	if(!tcb->isJoinable) {
-		mlibc::infoLogger() << "mlibc: pthread_join() called on a detached thread" << frg::endlog;
-		return EINVAL;
-	}
-
 	if (!__atomic_load_n(&tcb->isJoinable, __ATOMIC_ACQUIRE))
 		return EINVAL;
 
 	mlibc::thread_testcancel();
 
-	while (!__atomic_load_n(&tcb->didExit, __ATOMIC_ACQUIRE)) {
-		if (int e = sysdep<FutexWait>(&tcb->didExit, 0, nullptr); e == EINTR)
-			mlibc::thread_testcancel();
+	if constexpr (IsImplemented<ManagedThreadJoin>) {
+		if (int e = sysdep_or_panic<ManagedThreadJoin>(tcb); e)
+			return e;
+	} else {
+		while (!__atomic_load_n(&tcb->didExit, __ATOMIC_ACQUIRE)) {
+			if (int e = sysdep<FutexWait>(&tcb->didExit, 0, nullptr); e == EINTR)
+				mlibc::thread_testcancel();
+		}
 	}
 
 	if(ret && tcb->returnValueType == TcbThreadReturnValue::Pointer)
@@ -142,13 +156,18 @@ int thread_join(struct __mlibc_thread_data *thread, void *ret) {
 	else if(ret && tcb->returnValueType == TcbThreadReturnValue::Integer)
 		*reinterpret_cast<int *>(ret) = tcb->returnValue.integer;
 
-	// FIXME: destroy tcb here, currently we leak it
+	if constexpr (IsImplemented<ManagedThreadJoin>)
+		__rtld_releaseTcb(tcb);
+	// FIXME: generic targets still need TCB reclamation.
 
 	return 0;
 }
 
 int thread_detach(struct __mlibc_thread_data *thread) {
 	auto tcb = reinterpret_cast<Tcb *>(thread);
+	if constexpr (IsImplemented<ManagedThreadDetach>)
+		return sysdep_or_panic<ManagedThreadDetach>(tcb);
+
 	if (!__atomic_load_n(&tcb->isJoinable, __ATOMIC_RELAXED))
 		return EINVAL;
 
@@ -201,9 +220,10 @@ __attribute__ ((__noreturn__)) void thread_exit(thread_exit_return ret_val) {
 	self->returnValue = ret_val;
 
 	__atomic_store_n(&self->didExit, 1, __ATOMIC_RELEASE);
-	sysdep<FutexWake>(&self->didExit, true);
+	if constexpr (!IsImplemented<ManagedThreadJoin>)
+		sysdep<FutexWake>(&self->didExit, true);
 
-	// TODO: clean up thread resources when we are detached.
+	// TODO: clean up thread resources on detached threads on generic targets.
 
 	// TODO: do exit(0) when we're the only thread instead
 	mlibc::do_exit();

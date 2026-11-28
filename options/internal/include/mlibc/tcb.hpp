@@ -144,6 +144,15 @@ struct Tcb {
 	void *stackAddr;
 	size_t guardSize;
 
+#ifdef __vespertine__
+	void *tlsAllocation;
+	size_t tlsAllocationSize;
+	uintptr_t managedHandle;
+	unsigned managedExitState;
+	void *managedEntry;
+	void *managedArg;
+#endif
+
 	inline void invokeThreadFunc(void *entry, void *user_arg) {
 		if(returnValueType == TcbThreadReturnValue::Pointer) {
 			auto func = reinterpret_cast<void *(*)(void *)>(entry);

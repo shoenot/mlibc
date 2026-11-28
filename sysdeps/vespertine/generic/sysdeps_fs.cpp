@@ -1,4 +1,5 @@
 #include "sysdeps_shared.hpp"
+#include <unistd.h>
 
 namespace mlibc {
 
@@ -614,6 +615,41 @@ int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
 
     SyscallResult result = ::sys_invoke(handle, &invocation);
     return map_error(result.error);
+}
+
+int Sysdeps<Access>::operator()(const char *path, int mode) {
+    if (!path)
+        return EFAULT;
+    if (mode & ~(R_OK | W_OK | X_OK))
+        return EINVAL;
+
+    ensure_handles();
+    AccessRights rights(0);
+
+    if (mode != F_OK) {
+        struct stat info {};
+        int error = Sysdeps<Stat>()(fsfd_target::path, AT_FDCWD, path, 0, &info);
+        if (error)
+            return error;
+
+        const bool directory = S_ISDIR(info.st_mode);
+        if (mode & R_OK)
+            rights = rights | (directory ? AccessRights::LIST : AccessRights::READ);
+        if (mode & W_OK)
+            rights = rights | (directory
+                ? AccessRights::CREATE | AccessRights::REMOVE
+                : AccessRights::WRITE);
+        if (mode & X_OK)
+            rights = rights | (directory ? AccessRights::TRAVERSE : AccessRights::EXECUTE);
+    }
+
+    HandleID handle = 0;
+    int error = resolve_path(path, rights, &handle);
+    if (error)
+        return error;
+
+    auto result = ::sys_close(handle);
+    return result.error == SysError::Success ? 0 : map_error(result.error);
 }
 
 

@@ -34,6 +34,11 @@ struct PrepareStack {};
 // int sys_clone(void *tcb, pid_t *pid_out, void *stack);
 struct Clone {};
 
+// The kernel allocates, guards, and reclaims the thread stack.
+struct ManagedThreadCreate {};
+struct ManagedThreadJoin {};
+struct ManagedThreadDetach {};
+
 // int sys_futex_wait(int *pointer, int expected, const struct timespec *time);
 struct FutexWait {};
 // int sys_futex_wake(int *pointer, bool all);

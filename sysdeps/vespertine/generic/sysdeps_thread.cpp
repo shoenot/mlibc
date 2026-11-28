@@ -3,7 +3,13 @@
 namespace mlibc {
 
 void Sysdeps<Exit>::operator()(int status) {
-    sys_thread_terminate(static_cast<uint32_t>(status));
+    ensure_handles();
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_Proc;
+    inv.proc._0.tag = ProcOp::Tag::ProcOp_Exit;
+    inv.proc._0.exit.code = static_cast<uint8_t>(status);
+    sys_invoke(g_self_handle, &inv);
+    sys_thread_terminate(static_cast<uint8_t>(status));
 }
 
 int Sysdeps<TcbSet>::operator()(void *tcb) {

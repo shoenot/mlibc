@@ -157,7 +157,7 @@ struct FileStat {
 };
 
 enum class ProcState { Running, Terminating, Terminated, Suspended };
-enum class ProcTermReason { None, Exited, Terminated, Faulted };
+enum class ProcTermReason { None, Exited, Terminated, Faulted, TerminatedBySignal };
 
 struct ProcInfo {
     uintptr_t pid;
@@ -296,6 +296,8 @@ struct FileOp {
     FileOp_Truncate,
     FileOp_GetPrivateVmo,
     FileOp_Sync,
+    FileOp_SubmitReadAt,
+    FileOp_SubmitWriteAt,
   };
 
   struct FileOp_Read_Body {
@@ -328,6 +330,24 @@ struct FileOp {
     uintptr_t len;
   };
 
+  struct FileOp_SubmitReadAt_Body {
+    HandleID queue;
+    uintptr_t file_offset;
+    HandleID buffer;
+    uintptr_t buffer_offset;
+    uintptr_t len;
+    uintptr_t cookie;
+  };
+
+  struct FileOp_SubmitWriteAt_Body {
+    HandleID queue;
+    uintptr_t file_offset;
+    HandleID buffer;
+    uintptr_t buffer_offset;
+    uintptr_t len;
+    uintptr_t cookie;
+  };
+
   Tag tag;
   union {
     FileOp_Read_Body read;
@@ -336,6 +356,8 @@ struct FileOp {
     FileOp_Seek_Body seek;
     FileOp_Truncate_Body truncate;
     FileOp_GetPrivateVmo_Body get_private_vmo;
+    FileOp_SubmitReadAt_Body submit_read_at;
+    FileOp_SubmitWriteAt_Body submit_write_at;
   };
 };
 
@@ -385,6 +407,9 @@ struct ProcOp {
     ProcOp_SetFsBase,
     ProcOp_Unmap,
     ProcOp_Mprotect,
+    ProcOp_SendSignal,
+    ProcOp_ClaimNotifications,
+    ProcOp_Exit,
   };
 
   struct ProcOp_Terminate_Body {
@@ -397,8 +422,8 @@ struct ProcOp {
 
   struct ProcOp_SpawnThread_Body {
     uintptr_t entry;
-    uintptr_t stack_top;
     uintptr_t arg;
+    uintptr_t stack_size;
     uint8_t priority;
   };
 
@@ -422,6 +447,14 @@ struct ProcOp {
     uintptr_t prot;
   };
 
+  struct ProcOp_SendSignal_Body {
+    uint32_t code;
+  };
+
+  struct ProcOp_Exit_Body {
+    uint32_t code;
+  };
+
   Tag tag;
   union {
     ProcOp_Terminate_Body terminate;
@@ -431,6 +464,8 @@ struct ProcOp {
     ProcOp_SetFsBase_Body set_fs_base;
     ProcOp_Unmap_Body unmap;
     ProcOp_Mprotect_Body mprotect;
+    ProcOp_SendSignal_Body send_signal;
+    ProcOp_Exit_Body exit;
   };
 };
 
@@ -529,6 +564,7 @@ struct MemPoolOp {
     MemPoolOp_AllocateVmo,
     MemPoolOp_CreateSubPool,
     MemPoolOp_RequestExpansion,
+    MemPoolOp_CreateIoQueue,
   };
 
   struct MemPoolOp_AllocateVmo_Body {
@@ -543,11 +579,16 @@ struct MemPoolOp {
     uintptr_t additional_bytes;
   };
 
+  struct MemPoolOp_CreateIoQueue_Body {
+    uintptr_t entries;
+  };
+
   Tag tag;
   union {
     MemPoolOp_AllocateVmo_Body allocate_vmo;
     MemPoolOp_CreateSubPool_Body create_sub_pool;
     MemPoolOp_RequestExpansion_Body request_expansion;
+    MemPoolOp_CreateIoQueue_Body create_io_queue;
   };
 };
 
@@ -642,6 +683,7 @@ struct WaitOp {
   enum class Tag {
     WaitOp_One,
     WaitOp_Many,
+    WaitOp_ManyTimed,
   };
 
   struct WaitOp_One_Body {
@@ -653,10 +695,36 @@ struct WaitOp {
     uintptr_t count;
   };
 
+  struct WaitOp_ManyTimed_Body {
+    uintptr_t items_ptr;
+    uintptr_t count;
+    uintptr_t timeout_ns;
+  };
+
   Tag tag;
   union {
     WaitOp_One_Body one;
     WaitOp_Many_Body many;
+    WaitOp_ManyTimed_Body many_timed;
+  };
+};
+
+enum class NotificationOp {
+  NotificationOp_TakeNotification,
+};
+
+struct IoQueueOp {
+  enum class Tag {
+    IoQueueOp_Pop,
+  };
+
+  struct IoQueueOp_Pop_Body {
+    uintptr_t completion_ptr;
+  };
+
+  Tag tag;
+  union {
+    IoQueueOp_Pop_Body pop;
   };
 };
 
@@ -678,6 +746,8 @@ struct Invocation {
     Invocation_Socket,
     Invocation_Portal,
     Invocation_Wait,
+    Invocation_Notification,
+    Invocation_IoQueue,
   };
 
   struct Invocation_Channel_Body {
@@ -736,6 +806,14 @@ struct Invocation {
     WaitOp _0;
   };
 
+  struct Invocation_Notification_Body {
+    NotificationOp _0;
+  };
+
+  struct Invocation_IoQueue_Body {
+    IoQueueOp _0;
+  };
+
   Tag tag;
   union {
     Invocation_Channel_Body channel;
@@ -752,8 +830,29 @@ struct Invocation {
     Invocation_Socket_Body socket;
     Invocation_Portal_Body portal;
     Invocation_Wait_Body wait;
+    Invocation_Notification_Body notification;
+    Invocation_IoQueue_Body io_queue;
   };
 };
+
+// Keep these in sync with lib/vespertine-abi/src/wire.rs.
+static_assert(sizeof(Invocation) == 136);
+static_assert(offsetof(Invocation, proc) == 8);
+static_assert(offsetof(Invocation, thread) == 8);
+static_assert(offsetof(Invocation, wait) == 8);
+static_assert(sizeof(WaitItem) == 16);
+static_assert(offsetof(WaitItem, pending) == 12);
+static_assert(offsetof(WaitOp, many_timed) == 8);
+static_assert(offsetof(WaitOp::WaitOp_ManyTimed_Body, timeout_ns) == 16);
+static_assert(static_cast<unsigned>(WaitOp::Tag::WaitOp_ManyTimed) == 2);
+static_assert(offsetof(ProcOp, spawn_thread) == 8);
+static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, entry) == 0);
+static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, arg) == 8);
+static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, stack_size) == 16);
+static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, priority) == 24);
+static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_SpawnThread) == 3);
+static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Exit) == 10);
+static_assert(static_cast<unsigned>(ThreadOp::ThreadOp_Join) == 1);
 
 struct Termios {
   uint32_t c_iflag;

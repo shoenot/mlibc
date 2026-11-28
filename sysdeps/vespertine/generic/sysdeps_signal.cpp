@@ -14,4 +14,9 @@ int Sysdeps<Sigaction>::operator()(
   return ENOSYS;
 }
 
+int Sysdeps<Sigprocmask>::operator()(
+    int, const sigset_t *, sigset_t *) {
+    return ENOSYS;
+}
+
 } // namespace mlibc
