@@ -341,28 +341,15 @@ int Sysdeps<Dup>::operator()(int fd, int flags, int *newfd) {
         return EINVAL;
     if (flags & ~O_CLOEXEC)
         return EINVAL;
-    if (fd < 0 || static_cast<size_t>(fd) >= g_fd_table.capacity)
-        return EBADF;
-    if (!g_fd_table.entries[fd])
-        return EBADF;
-
-    for (size_t candidate = 3; candidate < g_fd_table.capacity; candidate++) {
-        if (!g_fd_table.entries[candidate]) {
-            int error = duplicate_fd_to(fd, static_cast<int>(candidate));
-            if (error)
-                return error;
-            *newfd = static_cast<int>(candidate);
-            return 0;
-        }
-    }
-
-    return EMFILE;
+    ensure_handles();
+    return duplicate_fd_from(fd, 0, flags, newfd);
 }
 
 int Sysdeps<Dup2>::operator()(int fd, int flags, int newfd) {
     if (flags & ~O_CLOEXEC)
         return EINVAL;
-    return duplicate_fd_to(fd, newfd);
+    ensure_handles();
+    return duplicate_fd_to(fd, newfd, flags);
 }
 
 int Sysdeps<Close>::operator()(int fd) {
@@ -485,6 +472,15 @@ int Sysdeps<Open>::operator()(
     }
 
 
+    if (flags & O_NONBLOCK) {
+        struct stat st{};
+        const int error = stat_handle(file_handle, &st);
+        if (error || !S_ISREG(st.st_mode)) {
+            ::sys_close(file_handle);
+            return error ? error : ENOTSUP;
+        }
+    }
+
     if (flags & O_TRUNC) {
         int access_mode = flags & O_ACCMODE;
         if (access_mode != O_WRONLY && access_mode != O_RDWR) {
@@ -507,7 +503,7 @@ int Sysdeps<Open>::operator()(
         }
     }
     
-    return install_fd(file_handle, fd);
+    return install_fd(file_handle, fd, flags);
 }
 
 int Sysdeps<Mkdir>::operator()(const char *path, mode_t mode) {
@@ -580,6 +576,138 @@ int Sysdeps<Chdir>::operator()(const char *path) {
     if (g_cwd_handle != VESPERTINE_HANDLE_CWD)
         ::sys_close(g_cwd_handle);
     g_cwd_handle = next;
+    return 0;
+}
+
+static bool same_directory(const struct stat &a, const struct stat &b) {
+    return S_ISDIR(a.st_mode) && S_ISDIR(b.st_mode)
+            && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+static int prepend_child_name(int parent_fd, const struct stat &child,
+        char *buffer, size_t *position) {
+    alignas(struct dirent) char entries[4096];
+
+    for (;;) {
+        size_t size;
+        int error = sysdep<ReadEntries>(parent_fd, entries, sizeof(entries), &size);
+        if (error)
+            return error;
+        if (!size)
+            return ENOENT;
+
+        for (size_t offset = 0; offset < size;) {
+            const auto *entry = reinterpret_cast<const struct dirent *>(entries + offset);
+            offset += entry->d_reclen;
+            // This file is also built into ld.so. Keep it free of libc imports.
+            const char *name = entry->d_name;
+            const bool dot = name[0] == '.' &&
+                    (!name[1] || (name[1] == '.' && !name[2]));
+            if (entry->d_type == DT_REG || dot)
+                continue;
+
+            struct stat candidate{};
+            error = sysdep<Stat>(fsfd_target::fd_path, parent_fd,
+                    entry->d_name, AT_SYMLINK_NOFOLLOW, &candidate);
+            if (error == ENOENT || error == EACCES || error == ENOTSUP)
+                continue;
+            if (error)
+                return error;
+            if (!same_directory(candidate, child))
+                continue;
+
+            const size_t length = strlen(entry->d_name);
+            if (length >= *position)
+                return ERANGE;
+            *position -= length;
+            memcpy(buffer + *position, entry->d_name, length);
+            buffer[--*position] = '/';
+            return 0;
+        }
+    }
+}
+
+int Sysdeps<GetCwd>::operator()(char *buffer, size_t size) {
+    if (!size)
+        return ERANGE;
+
+    ensure_handles();
+    const HandleID cwd = g_cwd_handle;
+    struct stat root{}, child{};
+    int error = stat_handle(g_root_handle, &root);
+    if (!error)
+        error = stat_handle(cwd, &child);
+    if (error)
+        return error;
+    if (!S_ISDIR(root.st_mode) || !S_ISDIR(child.st_mode))
+        return ENOTDIR;
+    if (!root.st_ino || !child.st_ino)
+        return ENOTSUP;
+
+    const struct stat original = child;
+    size_t position = size - 1;
+    buffer[position] = '\0';
+    HandleID current = cwd;
+    int current_fd = -1;
+
+    while (!same_directory(child, root)) {
+        HandleID parent;
+        error = resolve_path_from("..", current,
+                AccessRights::LIST | AccessRights::TRAVERSE, &parent);
+        if (error)
+            break;
+
+        struct stat parent_stat{};
+        error = stat_handle(parent, &parent_stat);
+        if (!error && same_directory(parent_stat, child))
+            error = ENOENT;
+        if (!error && (!parent_stat.st_ino || !S_ISDIR(parent_stat.st_mode)))
+            error = ENOTSUP;
+        if (error) {
+            ::sys_close(parent);
+            break;
+        }
+
+        int parent_fd;
+        error = install_fd(parent, &parent_fd);
+        if (error)
+            break;
+
+        error = prepend_child_name(parent_fd, child, buffer, &position);
+        if (current_fd >= 0)
+            close_fd_slot(current_fd);
+        current_fd = parent_fd;
+        current = parent;
+        child = parent_stat;
+        if (error)
+            break;
+    }
+
+    if (current_fd >= 0)
+        close_fd_slot(current_fd);
+    if (error)
+        return error;
+
+    if (position == size - 1) {
+        if (!position)
+            return ERANGE;
+        buffer[--position] = '/';
+    }
+
+    // A directory can disappear while the namespace is being walked.
+    HandleID resolved;
+    error = resolve_path_from(buffer + position, cwd, AccessRights(0), &resolved);
+    if (error)
+        return error;
+    struct stat verified{};
+    error = stat_handle(resolved, &verified);
+    ::sys_close(resolved);
+    if (error)
+        return error;
+    if (!same_directory(original, verified))
+        return ENOENT;
+
+    memmove(buffer, buffer + position, size - position);
     return 0;
 }
 

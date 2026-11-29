@@ -509,6 +509,8 @@ struct ProcManOp {
     uintptr_t capabilities_len;
     uintptr_t args_buffer_ptr;
     uintptr_t args_buffer_len;
+    uintptr_t env_buffer_ptr;
+    uintptr_t env_buffer_len;
     bool start_suspended;
   };
 
@@ -838,7 +840,7 @@ struct Invocation {
 };
 
 // Keep these in sync with lib/vespertine-abi/src/wire.rs.
-static_assert(sizeof(Invocation) == 136);
+static_assert(sizeof(Invocation) == 152);
 static_assert(offsetof(Invocation, proc) == 8);
 static_assert(offsetof(Invocation, thread) == 8);
 static_assert(offsetof(Invocation, wait) == 8);

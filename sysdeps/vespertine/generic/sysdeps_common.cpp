@@ -10,12 +10,9 @@ HandleID g_mem_pool = VESPERTINE_HANDLE_MEMORY_POOL;
 
 static HandleID bootstrap_fds[STATIC_FD_BOOTSTRAP_CAP] = {0, 0, 0};
 static size_t bootstrap_fd_dir_offsets[STATIC_FD_BOOTSTRAP_CAP] = {0};
-size_t bootstrap_fd_ref_storage[STATIC_FD_BOOTSTRAP_CAP] = {0};
-static size_t *bootstrap_fd_refs[STATIC_FD_BOOTSTRAP_CAP] = {nullptr};
 
 FdTable g_fd_table = { bootstrap_fds, STATIC_FD_BOOTSTRAP_CAP };
 size_t *g_fd_dir_offsets = bootstrap_fd_dir_offsets;
-size_t **g_fd_refs = bootstrap_fd_refs;
 
 int map_error(SysError err) {
     switch(err) {
@@ -87,9 +84,9 @@ void ensure_handles() {
             g_sink_handle = pkg->sink_handle;
             g_mem_pool = pkg->memory_pool_handle;
 
-            attach_owned_fd(STDIN_FILENO, pkg->source_handle);
-            attach_owned_fd(STDOUT_FILENO, pkg->sink_handle);
-            attach_owned_fd(STDERR_FILENO, pkg->sink_handle);
+            attach_owned_fd(STDIN_FILENO, pkg->source_handle, O_RDONLY);
+            attach_owned_fd(STDOUT_FILENO, pkg->sink_handle, O_WRONLY);
+            attach_owned_fd(STDERR_FILENO, pkg->sink_handle, O_WRONLY);
         }
 
         stack_initialized = true;

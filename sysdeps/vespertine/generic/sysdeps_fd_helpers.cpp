@@ -2,34 +2,27 @@
 
 namespace mlibc {
 
-int attach_owned_fd(int fd, HandleID handle) {
-    if (fd < 0 || static_cast<size_t>(fd) >= g_fd_table.capacity)
+// A live description can outlast the descriptor slot that originally opened it.
+struct OpenDescription {
+    HandleID handle;
+    size_t refs;
+    int status_flags;
+};
+
+static OpenDescription descriptions[STATIC_FD_BOOTSTRAP_CAP]{};
+static OpenDescription *fd_descriptions[STATIC_FD_BOOTSTRAP_CAP]{};
+static int fd_flags[STATIC_FD_BOOTSTRAP_CAP]{};
+
+static bool valid_slot(int fd) {
+    return fd >= 0 && static_cast<size_t>(fd) < g_fd_table.capacity;
+}
+
+int attach_owned_fd(int fd, HandleID handle, int flags) {
+    if (!valid_slot(fd) || !handle)
         return EBADF;
 
-    if (g_fd_table.entries[fd] == handle) {
-        size_t *refs = g_fd_refs[fd];
-        if (!refs) {
-            for (size_t i = 0; i < g_fd_table.capacity; i++) {
-                if (static_cast<int>(i) == fd)
-                    continue;
-                if (g_fd_table.entries[i] == handle && g_fd_refs[i]) {
-                    refs = g_fd_refs[i];
-                    ++*refs;
-                    break;
-                }
-            }
-
-            if (!refs) {
-                bootstrap_fd_ref_storage[fd] = 1;
-                refs = &bootstrap_fd_ref_storage[fd];
-            }
-
-            g_fd_refs[fd] = refs;
-        }
-
-        g_fd_dir_offsets[fd] = 0;
+    if (g_fd_table.entries[fd] == handle)
         return 0;
-    }
 
     if (g_fd_table.entries[fd]) {
         int error = close_fd_slot(fd);
@@ -37,62 +30,61 @@ int attach_owned_fd(int fd, HandleID handle) {
             return error;
     }
 
-    size_t *refs = nullptr;
-    for (size_t i = 0; i < g_fd_table.capacity; i++) {
-        if (static_cast<int>(i) == fd)
-            continue;
-        if (g_fd_table.entries[i] == handle && g_fd_refs[i]) {
-            refs = g_fd_refs[i];
+    OpenDescription *free = nullptr;
+    OpenDescription *description = nullptr;
+    for (auto &candidate : descriptions) {
+        if (candidate.refs && candidate.handle == handle) {
+            description = &candidate;
             break;
         }
+        if (!candidate.refs && !free)
+            free = &candidate;
     }
 
-    if (refs) {
-        ++*refs;
-    } else {
-        bootstrap_fd_ref_storage[fd] = 1;
-        refs = &bootstrap_fd_ref_storage[fd];
+    if (!description) {
+        if (!free)
+            return EMFILE;
+        description = free;
+        *description = {handle, 0, flags & (O_ACCMODE | O_NONBLOCK)};
     }
 
+    ++description->refs;
     g_fd_table.entries[fd] = handle;
-    g_fd_refs[fd] = refs;
+    fd_descriptions[fd] = description;
+    fd_flags[fd] = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
     g_fd_dir_offsets[fd] = 0;
     return 0;
 }
 
 int close_fd_slot(int fd) {
-    if (fd < 0 || static_cast<size_t>(fd) >= g_fd_table.capacity)
+    if (!valid_slot(fd) || !fd_descriptions[fd])
         return EBADF;
 
-    HandleID handle = g_fd_table.entries[fd];
-    if (!handle)
-        return EBADF;
-
-    size_t *refs = g_fd_refs[fd];
-    if (refs && *refs > 1) {
-        --*refs;
-    } else {
-        SyscallResult result = ::sys_close(handle);
+    auto *description = fd_descriptions[fd];
+    if (description->refs == 1) {
+        SyscallResult result = ::sys_close(description->handle);
         if (result.error != SysError::Success)
             return map_error(result.error);
-        if (refs)
-            *refs = 0;
     }
 
+    --description->refs;
     g_fd_table.entries[fd] = 0;
-    g_fd_refs[fd] = nullptr;
+    fd_descriptions[fd] = nullptr;
+    fd_flags[fd] = 0;
     g_fd_dir_offsets[fd] = 0;
     return 0;
 }
 
-int install_fd(HandleID handle, int *fd) {
+int install_fd(HandleID handle, int *fd, int flags) {
     for (size_t candidate = 3; candidate < g_fd_table.capacity; candidate++) {
-        if (g_fd_table.entries[candidate] == 0) {
-            int error = attach_owned_fd(static_cast<int>(candidate), handle);
-            if (error)
-                return error;
-            *fd = static_cast<int>(candidate);
-            return 0;
+        if (!g_fd_table.entries[candidate]) {
+            int error = attach_owned_fd(static_cast<int>(candidate), handle, flags);
+            if (!error) {
+                *fd = static_cast<int>(candidate);
+                return 0;
+            }
+            ::sys_close(handle);
+            return error;
         }
     }
 
@@ -100,37 +92,84 @@ int install_fd(HandleID handle, int *fd) {
     return EMFILE;
 }
 
-int duplicate_fd_to(int oldfd, int newfd) {
-    if (oldfd < 0 || static_cast<size_t>(oldfd) >= g_fd_table.capacity)
+int duplicate_fd_to(int oldfd, int newfd, int flags) {
+    if (!valid_slot(oldfd) || !fd_descriptions[oldfd] || !valid_slot(newfd))
         return EBADF;
-    if (newfd < 0 || static_cast<size_t>(newfd) >= g_fd_table.capacity)
-        return EBADF;
-
-    HandleID handle = g_fd_table.entries[oldfd];
-    if (!handle)
-        return EBADF;
-
     if (oldfd == newfd)
         return 0;
 
-    if (g_fd_table.entries[newfd]) {
-        int error = close_fd_slot(newfd);
-        if (error)
-            return error;
-    }
-
-    size_t *refs = g_fd_refs[oldfd];
-    if (!refs) {
-        bootstrap_fd_ref_storage[oldfd] = 1;
-        refs = &bootstrap_fd_ref_storage[oldfd];
-        g_fd_refs[oldfd] = refs;
-    }
-
-    ++*refs;
-    g_fd_table.entries[newfd] = handle;
-    g_fd_refs[newfd] = refs;
+    int error = attach_owned_fd(newfd, g_fd_table.entries[oldfd], flags);
+    if (error)
+        return error;
+    fd_flags[newfd] = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
     g_fd_dir_offsets[newfd] = g_fd_dir_offsets[oldfd];
     return 0;
+}
+
+int duplicate_fd_from(int oldfd, int minimum, int flags, int *newfd) {
+    if (!valid_slot(oldfd) || !fd_descriptions[oldfd])
+        return EBADF;
+    if (!valid_slot(minimum))
+        return EINVAL;
+
+    for (size_t candidate = minimum; candidate < g_fd_table.capacity; ++candidate) {
+        if (!g_fd_table.entries[candidate]) {
+            const int fd = static_cast<int>(candidate);
+            int error = duplicate_fd_to(oldfd, fd, flags);
+            if (!error)
+                *newfd = fd;
+            return error;
+        }
+    }
+
+    return EMFILE;
+}
+
+int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result) {
+    ensure_handles();
+    if (!valid_slot(fd) || !fd_descriptions[fd])
+        return EBADF;
+
+    *result = 0;
+    auto &description = *fd_descriptions[fd];
+    switch (request) {
+        case F_GETFD:
+            *result = fd_flags[fd];
+            return 0;
+        case F_SETFD:
+            fd_flags[fd] = va_arg(args, int) & FD_CLOEXEC;
+            return 0;
+        case F_DUPFD:
+        case F_DUPFD_CLOEXEC:
+            return duplicate_fd_from(fd, va_arg(args, int),
+                    request == F_DUPFD_CLOEXEC ? O_CLOEXEC : 0, result);
+        case F_GETFL:
+            *result = description.status_flags;
+            return 0;
+        case F_SETFL: {
+            const int requested = va_arg(args, int);
+            if (requested & ~(O_ACCMODE | O_NONBLOCK))
+                return ENOTSUP;
+
+            const int nonblocking = requested & O_NONBLOCK;
+            if (nonblocking == (description.status_flags & O_NONBLOCK))
+                return 0;
+
+            // This backend treats nonblocking as a status flag on regular files.
+            // Inherited stream handles carry no authority to change their mode.
+            struct stat st{};
+            int error = stat_handle(description.handle, &st);
+            if (error && error != ENOTSUP)
+                return error;
+            if (error || !S_ISREG(st.st_mode))
+                return ENOTSUP;
+
+            description.status_flags = (description.status_flags & O_ACCMODE) | nonblocking;
+            return 0;
+        }
+        default:
+            return EINVAL;
+    }
 }
 
 int resolve_path_from(const char *path, HandleID start, AccessRights rights, HandleID *handle) {

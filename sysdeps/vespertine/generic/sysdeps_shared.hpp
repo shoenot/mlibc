@@ -33,18 +33,17 @@ extern HandleID g_mem_pool;
 #define STATIC_FD_BOOTSTRAP_CAP 256
 extern FdTable g_fd_table;
 extern size_t *g_fd_dir_offsets;
-extern size_t **g_fd_refs;
-extern size_t bootstrap_fd_ref_storage[STATIC_FD_BOOTSTRAP_CAP];
 
 int map_error(SysError err);
 
 namespace mlibc {
 
 void ensure_handles();
-int attach_owned_fd(int fd, HandleID handle);
+int attach_owned_fd(int fd, HandleID handle, int flags);
 int close_fd_slot(int fd);
-int install_fd(HandleID handle, int *fd);
-int duplicate_fd_to(int oldfd, int newfd);
+int install_fd(HandleID handle, int *fd, int flags = O_RDONLY);
+int duplicate_fd_to(int oldfd, int newfd, int flags);
+int duplicate_fd_from(int oldfd, int minimum, int flags, int *newfd);
 int resolve_path(const char *path, AccessRights rights, HandleID *handle);
 int resolve_path_from(const char *path, HandleID start, AccessRights rights, HandleID *handle);
 int resolve_parent(const char *path, AccessRights rights, HandleID *parent, const char **name, char *storage, size_t storage_size);
