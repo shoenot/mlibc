@@ -55,8 +55,8 @@ struct CapabilityGrant {
 };
 
 struct ProcessInitPackage {
-    HandleID self_handle;
     HandleID root_handle;
+    HandleID self_handle;
     HandleID source_handle;
     HandleID sink_handle;
     HandleID memory_pool_handle;
@@ -70,6 +70,8 @@ struct ProcessInitPackage {
 
 static_assert(offsetof(CapabilityGrant, capability) == 16);
 static_assert(sizeof(CapabilityGrant) == 24);
+static_assert(offsetof(ProcessInitPackage, root_handle) == 0);
+static_assert(offsetof(ProcessInitPackage, self_handle) == 8);
 static_assert(offsetof(ProcessInitPackage, capabilities_ptr) == 48);
 static_assert(offsetof(ProcessInitPackage, capabilities_len) == 56);
 static_assert(offsetof(ProcessInitPackage, argc) == 64);
