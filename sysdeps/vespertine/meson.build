@@ -35,6 +35,7 @@ libc_sources += files(
     'generic/sysdeps_time.cpp',
     'generic/sysdeps_terminal.cpp',
     'generic/sysdeps_process.cpp',
+    'generic/sysdeps_system.cpp',
     'generic/sysdeps_signal.cpp',
     'generic/sysdeps_complex_stubs.cpp',
     'generic/helpers.cpp',

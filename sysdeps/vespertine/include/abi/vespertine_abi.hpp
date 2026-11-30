@@ -40,6 +40,8 @@ constexpr static const CapabilityID CAP_LIBC = 8200;
 
 constexpr static const CapabilityID CAP_LAUNCHER_CONNECT = 8448;
 
+constexpr static const CapabilityID CAP_SYSINFO = 0x2009;
+
 constexpr static const CapabilityID CAP_VREG_CONNECT = 8449;
 
 constexpr static const CapabilityID CAP_AUTH_CONNECT = 8450;
@@ -732,10 +734,48 @@ struct IoQueueOp {
   };
 };
 
+struct SysInfoSnapshot {
+    uint32_t abi_version;
+    uint32_t struct_size;
+
+    uint32_t online_logical_cpus;
+    uint32_t kernel_name_len;
+    uint32_t kernel_version_len;
+    uint32_t kernel_commit_len;
+    uint32_t architecture_len;
+    uint32_t cpu_model_len;
+
+    uint64_t uptime_ns;
+    uint64_t managed_memory_bytes;
+    uint64_t free_memory_bytes;
+
+    uint8_t kernel_name[32];
+    uint8_t kernel_version[64];
+    uint8_t kernel_commit[64];
+    uint8_t architecture[16];
+    uint8_t cpu_model[128];
+};
+
+struct InfoOp {
+    enum class Tag : uint32_t {
+        InfoOp_GetSnapshot = 0,
+    };
+
+    struct InfoOp_GetSnapshot_Body {
+        uintptr_t buffer_ptr;
+        uintptr_t len;
+    };
+
+    Tag tag;
+    union {
+        InfoOp_GetSnapshot_Body get_snapshot;
+    };
+};
+
 struct Invocation {
   enum class Tag {
     Invocation_Ping,
-    Invocation_GetInfo,
+    Invocation_Info,
     Invocation_Channel,
     Invocation_Directory,
     Invocation_File,
@@ -752,6 +792,10 @@ struct Invocation {
     Invocation_Wait,
     Invocation_Notification,
     Invocation_IoQueue,
+  };
+
+  struct Invocation_Info_Body {
+      InfoOp _0;
   };
 
   struct Invocation_Channel_Body {
@@ -820,6 +864,7 @@ struct Invocation {
 
   Tag tag;
   union {
+    Invocation_Info_Body info;
     Invocation_Channel_Body channel;
     Invocation_Directory_Body directory;
     Invocation_File_Body file;
@@ -857,6 +902,14 @@ static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, priority) == 24);
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_SpawnThread) == 3);
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Exit) == 10);
 static_assert(static_cast<unsigned>(ThreadOp::ThreadOp_Join) == 1);
+static_assert(sizeof(SysInfoSnapshot) == 360);
+static_assert(offsetof(SysInfoSnapshot, uptime_ns) == 32);
+static_assert(offsetof(SysInfoSnapshot, kernel_name) == 56);
+static_assert(sizeof(InfoOp) == 24);
+static_assert(offsetof(InfoOp, get_snapshot) == 8);
+static_assert(offsetof(InfoOp::InfoOp_GetSnapshot_Body, len) == 8);
+static_assert(offsetof(Invocation, info) == 8);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Channel) == 2);
 
 struct Termios {
   uint32_t c_iflag;

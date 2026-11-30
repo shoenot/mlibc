@@ -55,7 +55,8 @@ struct VespertineSysdepTags :
     GetEuid,
     GetGid,
     GetEgid,
-    Madvise
+    Madvise,
+    Uname
 {};
 
 template<typename Tag>
