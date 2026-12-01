@@ -1,13 +1,10 @@
 #include "sysdeps_shared.hpp"
+#include "directory_stream.hpp"
+#include <frg/vector.hpp>
+#include <mlibc/allocator.hpp>
 #include <unistd.h>
 
 namespace mlibc {
-
-struct AbiDirEntry {
-    uint8_t entry_type;
-    uint8_t name_len;
-    uint8_t name[254];
-};
 
 int Sysdeps<Write>::operator()(int fd, const void *buf, size_t count, ssize_t *bytes_written) {
     if (fd < 0 || (size_t)fd >= g_fd_table.capacity) return EBADF;
@@ -200,7 +197,10 @@ int Sysdeps<ReadEntries>::operator()(int fd, void *buffer, size_t max_size, size
 
     DirectoryOp dir_op{};
     dir_op.tag = DirectoryOp::Tag::DirectoryOp_List;
-    dir_op.list.offset = 0;
+    constexpr uint32_t request_id = 1;
+    size_t cursor = g_fd_dir_offsets[fd];
+    dir_op.list.offset = cursor;
+    dir_op.list.request_id = request_id;
     dir_op.list.sink = write_end;
 
     Invocation invocation{};
@@ -216,56 +216,85 @@ int Sysdeps<ReadEntries>::operator()(int fd, void *buffer, size_t max_size, size
     }
 
     size_t emitted = 0;
-    size_t seen = 0;
-    size_t cursor = g_fd_dir_offsets[fd];
-
+    directory_stream::Schema schema;
+    frg::vector<uint8_t, MemoryAllocator> payload{getAllocator()};
     for (;;) {
-        PacketHeader header{};
+        uint8_t raw_header[12];
         bool eof = false;
-        error = read_exact_handle(read_end, &header, sizeof(header), &eof);
-        if (error) {
-            ::sys_close(read_end);
-            return error;
-        }
-        if (eof)
+        error = read_exact_handle(read_end, raw_header, sizeof(raw_header), &eof);
+        if (error || eof) {
+            error = error ? error : EIO;
             break;
-
-        if (header.magic != VESPER_MAGIC
-                || header.packet_type != static_cast<uint32_t>(PacketType::DirEntry)
-                || header.payload_len != sizeof(AbiDirEntry)) {
-            ::sys_close(read_end);
-            return EIO;
+        }
+        directory_stream::Cursor header{raw_header, sizeof(raw_header)};
+        uint32_t magic, size;
+        uint16_t version, kind;
+        if (!header.integer(magic) || !header.integer(version) || !header.integer(kind)
+                || !header.integer(size) || magic != VESPER_MAGIC || version != 2
+                || size > directory_stream::max_payload) {
+            error = EIO;
+            break;
         }
 
-        AbiDirEntry native_entry{};
-        error = read_exact_handle(read_end, &native_entry, sizeof(native_entry), &eof);
-        if (error) {
-            ::sys_close(read_end);
-            return error;
-        }
-        if (eof) {
-            ::sys_close(read_end);
-            return EIO;
+        payload.resize(size);
+        error = read_exact_handle(read_end, payload.data(), size, &eof);
+        if (error || eof) {
+            error = error ? error : EIO;
+            break;
         }
 
-        if (seen++ < cursor) {
-            if (!(header.packet_flags & PacketFlags::HAS_NEXT))
+        directory_stream::Cursor body{payload.data(), size};
+        if (kind == directory_stream::description) {
+            if (!schema.declare(body)) {
+                error = EIO;
                 break;
+            }
             continue;
         }
+        uint32_t id;
+        if (!body.integer(id) || id != request_id) {
+            error = EIO;
+            break;
+        }
+        if (kind == directory_stream::reply) {
+            uint32_t status;
+            if (!body.integer(status) || (!status && body.remaining))
+                error = EIO;
+            else if (status)
+                error = map_error(static_cast<SysError>(status));
+            break;
+        }
+        directory_stream::Entry native_entry{};
+        if (kind != directory_stream::item || !schema.decode(body, native_entry)) {
+            error = EIO;
+            break;
+        }
 
-        size_t name_len = native_entry.name_len;
+        size_t name_len = native_entry.name.size;
+        if (name_len >= sizeof(((struct dirent *)nullptr)->d_name)) {
+            error = EIO;
+            break;
+        }
+        bool contains_nul = false;
+        for (size_t i = 0; i < name_len; ++i) {
+            if (native_entry.name.data[i] == 0) {
+                contains_nul = true;
+                break;
+            }
+        }
+        if (contains_nul) {
+            error = EIO;
+            break;
+        }
         size_t reclen = offsetof(struct dirent, d_name) + name_len + 1;
         size_t align = alignof(struct dirent);
         reclen = (reclen + align - 1) & ~(align - 1);
 
-        if (reclen > max_size) {
-            ::sys_close(read_end);
-            return EINVAL;
-        }
-
-        if (emitted + reclen > max_size)
+        if (reclen > max_size - emitted) {
+            if (!emitted)
+                error = EINVAL;
             break;
+        }
 
         auto *entry = reinterpret_cast<struct dirent *>(static_cast<char *>(buffer) + emitted);
         memset(entry, 0, reclen);
@@ -273,7 +302,7 @@ int Sysdeps<ReadEntries>::operator()(int fd, void *buffer, size_t max_size, size
         entry->d_off = cursor + 1;
         entry->d_reclen = reclen;
 
-        switch (native_entry.entry_type) {
+        switch (native_entry.kind) {
             case 1:
                 entry->d_type = DT_DIR;
                 break;
@@ -285,18 +314,18 @@ int Sysdeps<ReadEntries>::operator()(int fd, void *buffer, size_t max_size, size
                 break;
         }
 
-        memcpy(entry->d_name, native_entry.name, name_len);
+        memcpy(entry->d_name, native_entry.name.data, name_len);
         entry->d_name[name_len] = '\0';
 
         emitted += reclen;
         cursor++;
-        g_fd_dir_offsets[fd] = cursor;
 
-        if (!(header.packet_flags & PacketFlags::HAS_NEXT))
-            break;
     }
 
     ::sys_close(read_end);
+    if (error)
+        return error;
+    g_fd_dir_offsets[fd] = cursor;
     *bytes_read = emitted;
     return 0;
 }

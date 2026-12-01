@@ -259,6 +259,7 @@ struct DirectoryOp {
   struct DirectoryOp_List_Body {
     uintptr_t offset;
     HandleID sink;
+    uint32_t request_id;
   };
 
   struct DirectoryOp_CreateFile_Body {
