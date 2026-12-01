@@ -218,32 +218,18 @@ int Sysdeps<ReadEntries>::operator()(int fd, void *buffer, size_t max_size, size
     size_t emitted = 0;
     directory_stream::Schema schema;
     frg::vector<uint8_t, MemoryAllocator> payload{getAllocator()};
-    for (;;) {
-        uint8_t raw_header[12];
+    auto read_exact = [read_end](void *data, size_t size) -> int {
         bool eof = false;
-        error = read_exact_handle(read_end, raw_header, sizeof(raw_header), &eof);
-        if (error || eof) {
-            error = error ? error : EIO;
+        int error = read_exact_handle(read_end, data, size, &eof);
+        return error ? error : (eof ? EIO : 0);
+    };
+    for (;;) {
+        uint16_t kind;
+        error = directory_stream::read_packet(payload, kind, read_exact);
+        if (error)
             break;
-        }
-        directory_stream::Cursor header{raw_header, sizeof(raw_header)};
-        uint32_t magic, size;
-        uint16_t version, kind;
-        if (!header.integer(magic) || !header.integer(version) || !header.integer(kind)
-                || !header.integer(size) || magic != VESPER_MAGIC || version != 2
-                || size > directory_stream::max_payload) {
-            error = EIO;
-            break;
-        }
 
-        payload.resize(size);
-        error = read_exact_handle(read_end, payload.data(), size, &eof);
-        if (error || eof) {
-            error = error ? error : EIO;
-            break;
-        }
-
-        directory_stream::Cursor body{payload.data(), size};
+        directory_stream::Cursor body{payload.data(), payload.size()};
         if (kind == directory_stream::description) {
             if (!schema.declare(body)) {
                 error = EIO;
