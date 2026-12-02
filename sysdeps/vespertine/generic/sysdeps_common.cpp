@@ -87,6 +87,11 @@ void ensure_handles() {
             attach_owned_fd(STDIN_FILENO, pkg->source_handle, O_RDONLY);
             attach_owned_fd(STDOUT_FILENO, pkg->sink_handle, O_WRONLY);
             attach_owned_fd(STDERR_FILENO, pkg->sink_handle, O_WRONLY);
+#ifndef MLIBC_BUILDING_RTLD
+            mark_pipeline_input(STDIN_FILENO);
+            mark_pipeline_output(STDOUT_FILENO);
+            mark_pipeline_output(STDERR_FILENO);
+#endif
         }
 
         stack_initialized = true;

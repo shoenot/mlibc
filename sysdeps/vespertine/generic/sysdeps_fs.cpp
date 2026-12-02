@@ -7,6 +7,12 @@
 namespace mlibc {
 
 int Sysdeps<Write>::operator()(int fd, const void *buf, size_t count, ssize_t *bytes_written) {
+#ifndef MLIBC_BUILDING_RTLD
+    ensure_handles();
+    int error;
+    if (pipeline_write(fd, buf, count, bytes_written, error))
+        return error;
+#endif
     if (fd < 0 || (size_t)fd >= g_fd_table.capacity) return EBADF;
     HandleID handle = g_fd_table.entries[fd];
     if (handle == 0) return EBADF;
@@ -45,6 +51,12 @@ int Sysdeps<Write>::operator()(int fd, const void *buf, size_t count, ssize_t *b
 }
 
 int Sysdeps<Read>::operator()(int fd, void *buf, size_t count, ssize_t *bytes_read) {
+#ifndef MLIBC_BUILDING_RTLD
+    ensure_handles();
+    int error;
+    if (pipeline_read(fd, buf, count, bytes_read, error))
+        return error;
+#endif
     if (fd < 0 || (size_t)fd >= g_fd_table.capacity) return EBADF;
     HandleID handle = g_fd_table.entries[fd];
     if (handle == 0) return EBADF;
@@ -85,6 +97,16 @@ int Sysdeps<Stat>::operator()(fsfd_target fsfdt, int fd, const char *path, int f
 
     HandleID handle = 0;
     bool close_handle = false;
+
+#ifndef MLIBC_BUILDING_RTLD
+    const bool stat_fd = fsfdt == fsfd_target::fd
+        || (fsfdt == fsfd_target::fd_path
+            && (flags & AT_EMPTY_PATH)
+            && (!path || !*path));
+
+    if (stat_fd && pipeline_stat(fd, statbuf))
+        return 0;
+#endif
 
     switch (fsfdt) {
         case fsfd_target::fd:
@@ -335,13 +357,22 @@ int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *new_offse
 
     SyscallResult res = sys_invoke(handle, &inv);
     if (res.error == SysError::UnsupportedOperation) {
-        if (whence == SEEK_SET && offset >= 0) {
-            g_fd_dir_offsets[fd] = static_cast<size_t>(offset);
-            if (new_offset)
-                *new_offset = offset;
-            return 0;
-        }
-        return ESPIPE;
+        if (whence != SEEK_SET || offset < 0)
+            return ESPIPE;
+
+        struct stat st{};
+        int error = stat_handle(handle, &st);
+        if (error == ENOTSUP)
+            return ESPIPE;
+        if (error)
+            return error;
+        if (!S_ISDIR(st.st_mode))
+            return ESPIPE;
+
+        g_fd_dir_offsets[fd] = static_cast<size_t>(offset);
+        if (new_offset)
+            *new_offset = offset;
+        return 0;
     }
     if (res.error != SysError::Success) return map_error(res.error);
 

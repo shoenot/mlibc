@@ -1,4 +1,8 @@
 #include "sysdeps_shared.hpp"
+#ifndef MLIBC_BUILDING_RTLD
+#include <mlibc/lock.hpp>
+#include <vespertine/pipeline.h>
+#endif
 
 namespace mlibc {
 
@@ -7,17 +11,83 @@ struct OpenDescription {
     HandleID handle;
     size_t refs;
     int status_flags;
+
+#ifndef MLIBC_BUILDING_RTLD
+    bool packet_input = false;
+    bool packet_output = false;
+    bool write_failed = false;
+    vespertine_byte_reader_t *reader = nullptr;
+#endif
 };
 
 static OpenDescription descriptions[STATIC_FD_BOOTSTRAP_CAP]{};
 static OpenDescription *fd_descriptions[STATIC_FD_BOOTSTRAP_CAP]{};
 static int fd_flags[STATIC_FD_BOOTSTRAP_CAP]{};
 
+#ifndef MLIBC_BUILDING_RTLD
+template<typename Lock>
+class ScopedLock {
+public:
+    explicit ScopedLock(Lock &lock) : lock_(lock) { lock_.lock(); }
+    ~ScopedLock() { lock_.unlock(); }
+
+    ScopedLock(const ScopedLock &) = delete;
+    ScopedLock &operator=(const ScopedLock &) = delete;
+
+private:
+    Lock &lock_;
+};
+
+static RecursiveFutexLock fd_table_lock;
+
+static FutexLock input_locks[STATIC_FD_BOOTSTRAP_CAP];
+static FutexLock output_locks[STATIC_FD_BOOTSTRAP_CAP];
+#endif
+
 static bool valid_slot(int fd) {
     return fd >= 0 && static_cast<size_t>(fd) < g_fd_table.capacity;
 }
 
+#ifndef MLIBC_BUILDING_RTLD
+void mark_pipeline_input(int fd) {
+    ScopedLock guard{fd_table_lock};
+    if (valid_slot(fd) && fd_descriptions[fd])
+        fd_descriptions[fd]->packet_input = true;
+}
+
+void mark_pipeline_output(int fd) {
+    ScopedLock guard{fd_table_lock};
+    if (valid_slot(fd) && fd_descriptions[fd])
+        fd_descriptions[fd]->packet_output = true;
+}
+
+bool pipeline_stat(int fd, struct stat *out) {
+    ScopedLock guard{fd_table_lock};
+
+    if (!valid_slot(fd))
+        return false;
+
+    const auto *description = fd_descriptions[fd];
+    if (!description || (!description->packet_input && !description->packet_output))
+        return false;
+
+    *out = {};
+    out->st_mode = S_IFIFO;
+    if (description->packet_input)
+        out->st_mode |= S_IRUSR;
+    if (description->packet_output)
+        out->st_mode |= S_IWUSR;
+
+    out->st_nlink = 1;
+    out->st_blksize = 4096;
+    return true;
+}
+#endif
+
 int attach_owned_fd(int fd, HandleID handle, int flags) {
+#ifndef MLIBC_BUILDING_RTLD
+    ScopedLock table_guard{fd_table_lock};
+#endif
     if (!valid_slot(fd) || !handle)
         return EBADF;
 
@@ -56,26 +126,146 @@ int attach_owned_fd(int fd, HandleID handle, int flags) {
     return 0;
 }
 
-int close_fd_slot(int fd) {
-    if (!valid_slot(fd) || !fd_descriptions[fd])
-        return EBADF;
-
-    auto *description = fd_descriptions[fd];
+static int release_description(OpenDescription *description) {
     if (description->refs == 1) {
-        SyscallResult result = ::sys_close(description->handle);
+        auto result = ::sys_close(description->handle);
         if (result.error != SysError::Success)
             return map_error(result.error);
+
+#ifndef MLIBC_BUILDING_RTLD
+        vespertine_byte_reader_destroy(description->reader);
+        description->reader = nullptr;
+#endif
     }
 
     --description->refs;
+    return 0;
+}
+
+#ifndef MLIBC_BUILDING_RTLD
+
+// a null result with error == 0 means an ordinary descriptor
+static OpenDescription *pin_pipeline(int fd, bool writing, int &error) {
+    ScopedLock guard{fd_table_lock};
+    error = 0;
+
+    if (!valid_slot(fd) || !fd_descriptions[fd]) {
+        error = EBADF;
+        return nullptr;
+    }
+
+    auto *description = fd_descriptions[fd];
+    if (!description->packet_input && !description->packet_output)
+        return nullptr;
+
+    if (writing ? !description->packet_output : !description->packet_input) {
+        error = EBADF;
+        return nullptr;
+    }
+
+    ++description->refs;
+    return description;
+}
+
+static void unpin_pipeline(OpenDescription *description, int &error) {
+    ScopedLock guard{fd_table_lock};
+    int close_error = release_description(description);
+    if (!error)
+        error = close_error;
+}
+
+bool pipeline_read(int fd, void *buf, size_t count,
+                   ssize_t *bytes_read, int &error) {
+    auto *description = pin_pipeline(fd, false, error);
+    if (!description)
+        return error != 0;
+
+    *bytes_read = 0;
+    if (count && !buf) {
+        error = EFAULT;
+    } else if (count) {
+        ScopedLock guard{input_locks[description - descriptions]};
+        vespertine_status_t status = VESPERTINE_OK;
+
+        if (!description->reader) {
+            status = vespertine_byte_reader_create(
+                description->handle, &description->reader);
+        }
+
+        if (status == VESPERTINE_OK) {
+            size_t received = 0;
+            status = vespertine_byte_reader_read(
+                description->reader, static_cast<uint8_t *>(buf),
+                count, &received);
+            if (status == VESPERTINE_OK)
+                *bytes_read = static_cast<ssize_t>(received);
+        }
+
+        error = map_error(static_cast<SysError>(status));
+    }
+
+    unpin_pipeline(description, error);
+    return true;
+}
+
+bool pipeline_write(int fd, const void *buf, size_t count,
+                    ssize_t *bytes_written, int &error) {
+    auto *description = pin_pipeline(fd, true, error);
+    if (!description)
+        return error != 0;
+
+    *bytes_written = 0;
+    if (count && !buf) {
+        error = EFAULT;
+    } else if (count) {
+        ScopedLock guard{output_locks[description - descriptions]};
+
+        if (description->write_failed) {
+            error = EIO;
+        } else {
+            size_t accepted = 0;
+            auto status = vespertine_write_bytes(
+                description->handle, static_cast<const uint8_t *>(buf),
+                count, &accepted);
+
+            if (status == VESPERTINE_OK) {
+                *bytes_written = static_cast<ssize_t>(accepted);
+            } else {
+                // a prefix of the frame may already be visible to the peer
+                description->write_failed = true;
+                error = map_error(static_cast<SysError>(status));
+            }
+        }
+    }
+
+    unpin_pipeline(description, error);
+    return true;
+}
+
+#endif
+
+int close_fd_slot(int fd) {
+#ifndef MLIBC_BUILDING_RTLD
+    ScopedLock table_guard{fd_table_lock};
+#endif
+    if (!valid_slot(fd) || !fd_descriptions[fd])
+        return EBADF;
+
+    int error = release_description(fd_descriptions[fd]);
+    if (error)
+        return error;
+
     g_fd_table.entries[fd] = 0;
+    g_fd_dir_offsets[fd] = 0;
     fd_descriptions[fd] = nullptr;
     fd_flags[fd] = 0;
-    g_fd_dir_offsets[fd] = 0;
     return 0;
 }
 
 int install_fd(HandleID handle, int *fd, int flags) {
+#ifndef MLIBC_BUILDING_RTLD
+    ScopedLock table_guard{fd_table_lock};
+#endif
     for (size_t candidate = 3; candidate < g_fd_table.capacity; candidate++) {
         if (!g_fd_table.entries[candidate]) {
             int error = attach_owned_fd(static_cast<int>(candidate), handle, flags);
@@ -93,6 +283,9 @@ int install_fd(HandleID handle, int *fd, int flags) {
 }
 
 int duplicate_fd_to(int oldfd, int newfd, int flags) {
+#ifndef MLIBC_BUILDING_RTLD
+    ScopedLock table_guard{fd_table_lock};
+#endif
     if (!valid_slot(oldfd) || !fd_descriptions[oldfd] || !valid_slot(newfd))
         return EBADF;
     if (oldfd == newfd)
@@ -107,6 +300,9 @@ int duplicate_fd_to(int oldfd, int newfd, int flags) {
 }
 
 int duplicate_fd_from(int oldfd, int minimum, int flags, int *newfd) {
+#ifndef MLIBC_BUILDING_RTLD
+    ScopedLock table_guard{fd_table_lock};
+#endif
     if (!valid_slot(oldfd) || !fd_descriptions[oldfd])
         return EBADF;
     if (!valid_slot(minimum))
@@ -361,6 +557,8 @@ int resolve_parent(const char *path, AccessRights rights, HandleID *parent, cons
 
     return resolve_path(parent_path, rights, parent);
 }
+
+
 
 
 } // namespace mlibc

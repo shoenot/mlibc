@@ -54,4 +54,16 @@ int stat_handle(HandleID handle, struct stat *statbuf);
 int read_exact_handle(HandleID handle, void *buffer, size_t size, bool *eof);
 char *find_last_char(char *string, char character);
 
+
+#ifndef MLIBC_BUILDING_RTLD
+void mark_pipeline_input(int fd);
+void mark_pipeline_output(int fd);
+
+bool pipeline_read(int fd, void *buf, size_t count,
+                   ssize_t *bytes_read, int &error);
+bool pipeline_write(int fd, const void *buf, size_t count,
+                    ssize_t *bytes_written, int &error);
+bool pipeline_stat(int fd, struct stat *out);
+#endif
+
 } // namespace mlibc

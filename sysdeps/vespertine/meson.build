@@ -44,13 +44,18 @@ libc_sources += files(
 libc_include_dirs += inc
 
 if not headers_only
-    crt = custom_target('crt1',
-        build_by_default: true,
-        command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
-        input: 'generic/crt1.S',
-        output: 'crt1.o',
-        install: true,
-        install_dir: get_option('libdir')
+    vespertine_root = get_option('vespertine_sysroot')
+    if vespertine_root == ''
+        error('Set -Dvespertine_sysroot to the staged Vespertine filesystem')
+    endif
+
+    vespertine_libdir = vespertine_root / 'System' / 'Libraries'
+    libc_include_dirs += include_directories(vespertine_root / 'System' / 'Headers')
+    libc_deps += c_compiler.find_library(
+        'vespertine',
+        dirs: [vespertine_libdir],
+        static: true,
+        required: true,
     )
 endif
 
