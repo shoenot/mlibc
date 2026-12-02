@@ -135,11 +135,15 @@ struct ObosSysdepTags :
 	InetConfigured,
 	GetEntropy,
 	Clone,
-	TcbSet,
+	TpSet,
 	PrepareStack
 {};
 
 template<typename Tag>
 using Sysdeps = SysdepOf<ObosSysdepTags, Tag>;
+
+struct SysdepTraits {
+	static constexpr bool usesRtNetlink = false;
+};
 
 } // namespace mlibc

@@ -12,7 +12,7 @@ void Sysdeps<Exit>::operator()(int status) {
     sys_thread_terminate(static_cast<uint8_t>(status));
 }
 
-int Sysdeps<TcbSet>::operator()(void *tcb) {
+int Sysdeps<TpSet>::operator()(void *tcb) {
     ensure_handles();
     ProcOp::ProcOp_SetFsBase_Body fs_body;
     fs_body.fs_base = reinterpret_cast<uintptr_t>(tcb);

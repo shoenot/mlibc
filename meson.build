@@ -1,5 +1,6 @@
 project(
 	'mlibc',
+	version: '7.0.0',
 	default_options: [
 		'cpp_std=c++23',
 		'c_std=gnu11',
@@ -51,7 +52,7 @@ if cross_libc_ld_prefix == '' or build_machine.cpu_family() == host_machine.cpu_
 	build_tests_cross_libc = false
 endif
 
-libgcc_dependency = get_option('libgcc_dependency')
+ifuncs_supported = false
 internal_conf = configuration_data()
 mlibc_conf = configuration_data()
 
@@ -65,25 +66,51 @@ if not headers_only
 		error('GCC version 13 or higher is required; found version ' + cpp_compiler.version())
 	endif
 
+	ifunc_check = '''
+	static_assert(__has_attribute(ifunc));
+	void my_func_impl() {}
+
+	extern "C" void (*resolver())() {
+		return my_func_impl;
+	}
+
+	void my_func() __attribute__((ifunc("resolver")));
+
+	int main() {
+		return 0;
+	}
+	'''
+
+	ifuncs_supported = cpp_compiler.compiles(ifunc_check, name: 'C++ compiler supports ifunc')
+
 	target_triple = run_command(c_compiler.cmd_array(), '-dumpmachine', check: true).stdout()
 	use_freestnd_hdrs = get_option('use_freestnd_hdrs').disable_auto_if(
 			target_triple.to_lower().contains('mlibc'))
+	libgcc_dependency = get_option('libgcc_dependency').enable_auto_if(
+			target_triple.to_lower().contains('mlibc')).enabled()
 
-	freestnd_c_hdrs_dep = dependency(
-		'freestnd-c-hdrs-' + host_machine.cpu_family(),
+	freestanding_c_hdrs_dep = dependency(
+		'freestanding-c-hdrs',
 		required: use_freestnd_hdrs,
-		fallback: ['freestnd-c-hdrs', 'freestnd_c_hdrs_dep'],
+		fallback: ['freestanding-c-hdrs', 'freestanding_c_hdrs_dep'],
 	)
-	libc_deps += freestnd_c_hdrs_dep
-	rtld_deps += freestnd_c_hdrs_dep
+	libc_deps += freestanding_c_hdrs_dep
+	rtld_deps += freestanding_c_hdrs_dep
 
-	freestnd_cxx_hdrs_dep = dependency(
-		'freestnd-cxx-hdrs-' + host_machine.cpu_family(),
+	freestanding_cxx_hdrs_dep = dependency(
+		'freestanding-cxx-hdrs',
 		required: use_freestnd_hdrs,
-		fallback: ['freestnd-cxx-hdrs', 'freestnd_cxx_hdrs_dep'],
+		fallback: ['freestanding-cxx-hdrs', 'freestanding_cxx_hdrs_dep'],
 	)
-	libc_deps += freestnd_cxx_hdrs_dep
-	rtld_deps += freestnd_cxx_hdrs_dep
+	libc_deps += freestanding_cxx_hdrs_dep
+	rtld_deps += freestanding_cxx_hdrs_dep
+
+	# With the freestanding headers, nothing we build for mlibc may see the headers of the
+	# compiler or of the system, only ours and the freestanding ones.
+	freestanding_hdrs_args = []
+	if freestanding_c_hdrs_dep.found() and freestanding_cxx_hdrs_dep.found()
+		freestanding_hdrs_args += '-nostdinc'
+	endif
 
 	frigg_dep = dependency(
 		'frigg',
@@ -105,15 +132,20 @@ if not headers_only
 	rtld_deps += libsmarter_dep
 
 	mlibc_c_args = ['-Wno-unused-function', '-D__MLIBC_BUILDING_MLIBC', '-fno-builtin', '-ffreestanding']
+	mlibc_c_args += freestanding_hdrs_args
 	mlibc_link_args = ['-nostdlib']
 	add_project_arguments('-Werror=misleading-indentation', language: ['c', 'cpp'])
 	add_project_arguments('-fno-rtti', '-fno-exceptions', language: 'cpp')
+
+	# mlibc uses the priority range reserved for the C library, which GCC warns about.
+	add_project_arguments(cpp_compiler.get_supported_arguments('-Wno-prio-ctor-dtor'),
+		language: 'cpp')
 
 	if get_option('buildtype').startswith('debug')
 		add_project_arguments('-D__MLIBC_DEBUG', language : ['c', 'cpp'])
 	endif
 
-	if not freestnd_c_hdrs_dep.found()
+	if not freestanding_c_hdrs_dep.found()
 		searchdirs = run_command(c_compiler.cmd_array(), '-print-search-dirs',
 					check: true).stdout()
 		searchdirs_arr = searchdirs.split('\n')
@@ -139,7 +171,7 @@ if not headers_only
 		libc_include_dirs += include_directories(ccdir / 'include')
 	endif
 
-	if not freestnd_cxx_hdrs_dep.found()
+	if not freestanding_cxx_hdrs_dep.found()
 		cplusplus_include_path = []
 
 		c_output = run_command(c_compiler.cmd_array(), '-E', '-v', '-x', 'c',
@@ -211,6 +243,12 @@ if default_library_paths.length() == 0
 	endif
 endif
 
+if get_option('mlibc_abi') == 'next'
+	mlibc_abi = 8
+else
+	mlibc_abi = get_option('mlibc_abi').to_int()
+endif
+
 internal_conf.set_quoted('MLIBC_SYSTEM_NAME', host_machine.system())
 internal_conf.set_quoted('MLIBC_DEFAULT_LIBRARY_PATHS', '\\n'.join(default_library_paths))
 internal_conf.set('MLIBC_NUM_DEFAULT_LIBRARY_PATHS', default_library_paths.length())
@@ -218,6 +256,7 @@ internal_conf.set10('MLIBC_MAP_DSO_SEGMENTS', false)
 internal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', false)
 internal_conf.set10('MLIBC_MAP_FILE_WINDOWS', false)
 internal_conf.set10('MLIBC_DEBUG_ALLOCATOR', get_option('debug_allocator'))
+internal_conf.set10('MLIBC_IFUNCS_SUPPORTED', ifuncs_supported)
 
 #----------------------------------------------------------------------------------------
 # Configuration based on sysdeps.
@@ -258,11 +297,6 @@ elif host_machine.system() == 'managarm'
 	internal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', true)
 	internal_conf.set10('MLIBC_MAP_FILE_WINDOWS', true)
 	subdir('sysdeps/managarm')
-elif host_machine.system() == 'ironclad'
-	rtld_include_dirs += include_directories('sysdeps/ironclad/include')
-	libc_include_dirs += include_directories('sysdeps/ironclad/include')
-	internal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', true)
-	subdir('sysdeps/ironclad')
 elif host_machine.system() == 'keyronex'
 	rtld_include_dirs += include_directories('sysdeps/keyronex/include')
 	libc_include_dirs += include_directories('sysdeps/keyronex/include')
@@ -286,10 +320,32 @@ elif host_machine.system() == 'obos'
 elif host_machine.system() == 'zinnia'
 	rtld_include_dirs += include_directories('sysdeps/zinnia/include')
 	libc_include_dirs += include_directories('sysdeps/zinnia/include')
+
+	if get_option('zinnia_kernel_headers') != ''
+		if not import('fs').is_dir(get_option('zinnia_kernel_headers') / 'zinnia')
+			error('zinnia_kernel_headers is not set to a valid path')
+		endif
+
+		rtld_include_dirs += include_directories(get_option('zinnia_kernel_headers'))
+		libc_include_dirs += include_directories(get_option('zinnia_kernel_headers'))
+	endif
+
 	internal_conf.set10('MLIBC_MAP_DSO_SEGMENTS', true)
 	internal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', true)
 	internal_conf.set10('MLIBC_MAP_FILE_WINDOWS', true)
 	subdir('sysdeps/zinnia')
+elif host_machine.system() == 'ethereal'
+	rtld_include_dirs += include_directories('sysdeps/ethereal/include')
+	libc_include_dirs += include_directories('sysdeps/ethereal/include')
+	internal_conf.set10('MLIBC_MAP_DSO_SEGMENTS', true)
+	internal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', false)
+	internal_conf.set10('MLIBC_MAP_FILE_WINDOWS', true)
+	subdir('sysdeps/ethereal')
+elif host_machine.system() == 'cryptix'
+	rtld_include_dirs += include_directories('sysdeps/cryptix/include')
+	libc_include_dirs += include_directories('sysdeps/cryptix/include')
+	internal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', true)
+	subdir('sysdeps/cryptix')
 elif host_machine.system() == 'vespertine'
     # The bare-metal clang driver ignores -shared. Pass it directly to lld.
     if not headers_only and get_option('default_library') != 'static'
@@ -318,6 +374,7 @@ posix_option = get_option('posix_option').require(sysdep_supported_options.get('
 linux_option = get_option('linux_option').require(sysdep_supported_options.get('linux', false)).allowed()
 glibc_option = get_option('glibc_option').require(sysdep_supported_options.get('glibc', false)).allowed()
 bsd_option = get_option('bsd_option').require(sysdep_supported_options.get('bsd', false)).allowed()
+bsd_procdesc_option = sysdep_supported_options.get('bsd-procdesc', false)
 linux_epoll_option = sysdep_supported_options.get('linux-epoll', linux_option)
 linux_timerfd_option = sysdep_supported_options.get('linux-timerfd', linux_option)
 linux_signalfd_option = sysdep_supported_options.get('linux-signalfd', linux_option)
@@ -325,10 +382,12 @@ linux_eventfd_option = sysdep_supported_options.get('linux-eventfd', linux_optio
 linux_reboot_option = sysdep_supported_options.get('linux-reboot', linux_option)
 linux_wrappers_option = linux_option and sysdep_supported_options.get('linux_wrappers', false)
 
+mlibc_conf.set('__MLIBC_ABI', mlibc_abi)
 mlibc_conf.set10('__MLIBC_POSIX_OPTION', posix_option)
 mlibc_conf.set10('__MLIBC_LINUX_OPTION', linux_option)
 mlibc_conf.set10('__MLIBC_GLIBC_OPTION', glibc_option)
 mlibc_conf.set10('__MLIBC_BSD_OPTION', bsd_option)
+mlibc_conf.set10('__MLIBC_BSD_PROCDESC_OPTION', bsd_procdesc_option)
 mlibc_conf.set10('__MLIBC_LINUX_EPOLL_OPTION', linux_epoll_option)
 mlibc_conf.set10('__MLIBC_LINUX_TIMERFD_OPTION', linux_timerfd_option)
 mlibc_conf.set10('__MLIBC_LINUX_SIGNALFD_OPTION', linux_signalfd_option)
@@ -402,6 +461,11 @@ if bsd_option
 	libc_include_dirs += include_directories('options/bsd/include')
 endif
 
+if bsd_procdesc_option
+	rtld_include_dirs += include_directories('options/bsd-procdesc/include')
+	libc_include_dirs += include_directories('options/bsd-procdesc/include')
+endif
+
 if linux_epoll_option
 	rtld_include_dirs += include_directories('options/linux-epoll/include')
 	libc_include_dirs += include_directories('options/linux-epoll/include')
@@ -445,6 +509,7 @@ configure_file(input: 'mlibc-config.h.in',
 
 internal_sources = [
 	'options/internal/generic/allocator.cpp',
+	'options/internal/generic/atfork.cpp',
 	'options/internal/generic/c-locale-defaults.cpp',
 	'options/internal/generic/charcode.cpp',
 	'options/internal/generic/charset.cpp',
@@ -469,6 +534,8 @@ internal_sources = [
 	'options/internal/gcc/stack_protector.cpp',
 	'options/internal/gcc/guard-abi.cpp',
 	'options/internal/gcc-extra/cxxabi.cpp',
+	'options/internal' / host_machine.cpu_family() / 'assembly-asserts.cpp',
+	'options/internal' / host_machine.cpu_family() / 'atomics.cpp',
 	'options/internal' / host_machine.cpu_family() / 'setjmp.S',
 	'options/internal' / host_machine.cpu_family() / 'fenv.S',
 ]
@@ -519,6 +586,10 @@ if not no_headers
 		'options/internal/include/bits/getopt.h',
 		'options/internal/include/bits/reclen_t.h',
 		'options/internal/include/bits/timeval.h',
+		'options/internal/include/bits/pthread_types.h',
+		'options/internal/include/bits/pthread_attr_t.h',
+		'options/internal/include/bits/pthread_sizes.h',
+		'options/internal/include/bits/sysmacros.h',
 		subdir: 'bits'
 	)
 endif
@@ -540,6 +611,10 @@ rtld_sources += [
 
 rtld_dso_sources += ['options/rtld' / host_machine.cpu_family() / 'entry.S']
 
+static_cpp_args = []
+ld_cpp_args = []
+libc_cpp_args = []
+
 subdir('options/elf')
 subdir('options/ansi')
 subdir('options/posix')
@@ -548,6 +623,7 @@ subdir('options/glibc')
 subdir('options/linux-wrappers')
 subdir('options/linux')
 subdir('options/bsd')
+subdir('options/bsd-procdesc')
 subdir('options/linux-epoll')
 subdir('options/linux-timerfd')
 subdir('options/linux-signalfd')
@@ -561,17 +637,64 @@ if not headers_only
 		cpp_compiler = meson.get_compiler('cpp')
 		cpp_link_args = get_option('cpp_link_args')
 		libgcc_path = run_command(cpp_compiler.cmd_array(), cpp_link_args, '-print-libgcc-file-name',
-							capture: true, check: true).stdout().strip()
+							capture: true, check: false).stdout().strip()
 
-		if not fs.is_file(libgcc_path)
-			error('libgcc/compiler-rt library (' + libgcc_path + ') is missing')
+		# The library may be missing or built for another ABI, so check that it links as
+		# libc.so does, with a division that needs it on every architecture. Unless it was
+		# asked for, fall back to freestanding-lgrt.
+		libgcc_check = '''
+		#ifdef __SIZEOF_INT128__
+		typedef unsigned __int128 wide;
+		#else
+		typedef unsigned long long wide;
+		#endif
+		wide divide(wide a, wide b) { return a / b; }
+		'''
+		if fs.is_file(libgcc_path) and cpp_compiler.links(libgcc_check,
+				args: ['-nostdlib', '-shared', '-fPIC', '-Wl,--no-undefined', libgcc_path],
+				name: 'libgcc/compiler-rt links')
+			libgcc = declare_dependency(link_args: libgcc_path)
+			rtlib_deps += libgcc
+		elif get_option('libgcc_dependency').enabled()
+			error('libgcc/compiler-rt library (' + libgcc_path + ') is missing or does not link')
+		else
+			libgcc_dependency = false
 		endif
-
-		libgcc = declare_dependency(link_args: libgcc_path)
-		rtlib_deps += libgcc
 	endif
 
-	ld_cpp_args = [
+	if not libgcc_dependency
+		# freestanding-lgrt is built with the flags of the code that calls it, but without
+		# LTO or sanitizers.
+		freestanding_lgrt = subproject('freestanding-lgrt')
+		freestanding_lgrt_lib = static_library('freestanding-lgrt',
+			freestanding_lgrt.get_variable('freestanding_lgrt_sources'),
+			c_args: mlibc_c_args + [
+				'-fno-lto',
+				# ld.so calls it before it sets up the stack protector.
+				'-fno-stack-protector',
+				# libc.so and ld.so must not export its routines.
+				'-fvisibility=hidden',
+				# It is a single object, so links rely on --gc-sections to drop what is unused.
+				'-ffunction-sections',
+				'-fdata-sections',
+				'-DFREESTANDING_LGRT_ENABLE_FLOAT',
+				# mlibc provides the C library functions, and the libatomic routines that it
+				# needs in options/internal/<arch>/atomics.cpp.
+				'-DFREESTANDING_LGRT_DISABLE_LIBC_FUNCS',
+				'-DFREESTANDING_LGRT_DISABLE_LIBATOMIC_FUNCS',
+			],
+			dependencies: freestanding_c_hdrs_dep,
+			override_options: ['b_lto=false', 'b_sanitize=none', 'werror=false'],
+			pic: true,
+			install: false,
+		)
+		rtlib_deps += declare_dependency(
+			link_with: freestanding_lgrt_lib,
+			link_args: ['-Wl,--gc-sections'],
+		)
+	endif
+
+	ld_cpp_args += [
 		'-fvisibility=hidden',
 		'-fvisibility-inlines-hidden',
 		'-fno-stack-protector',
@@ -580,7 +703,7 @@ if not headers_only
 		'-Wno-unknown-pragmas',
 	] + mlibc_c_args
 
-	libc_cpp_args = [
+	libc_cpp_args += [
 		'-Wno-unknown-pragmas',
 		'-DFRG_HAVE_LIBC',
 	] + mlibc_c_args
@@ -590,7 +713,9 @@ if not headers_only
 		# Disable libstdc++ assertions to avoid undefined references to std::__glibcxx_assert_fail
 		libc_cpp_args += ['-U_GLIBCXX_ASSERTIONS', '-D_GLIBCXX_NO_ASSERTIONS']
 		ld_cpp_args += ['-fno-sanitize=function']
-	elif c_compiler.get_id() == 'gcc'
+	elif c_compiler.get_id() == 'gcc' and '-nostdinc' not in freestanding_hdrs_args
+		# Without the freestanding headers, GCC still gets its own through the include
+		# directories added above.
 		libc_cpp_args += ['-nostdinc']
 	endif
 
@@ -605,32 +730,35 @@ if not headers_only
 
 	# Our libraries have different behaviour when built as static and shared libraries.
 	# Hence we need to rebuild the object files with a different define for each mode.
-	if library_type in ['static', 'both']
-		static_cpp_args = [
-			'-DMLIBC_STATIC_BUILD',
-		]
-		ld_static_lib = static_library(ld_library_name, rtld_sources,
-			name_prefix: '',
-			cpp_args: mlibc_c_args + ld_cpp_args + static_cpp_args,
-			link_args: mlibc_link_args,
-			include_directories: rtld_include_dirs,
-			dependencies: rtld_deps + rtlib_deps,
-			install: false
-		)
-		libc_static = static_library('c', libc_all_sources,
-			c_args: mlibc_c_args,
-			cpp_args: static_cpp_args + ['-fno-stack-protector', libc_cpp_args],
-			link_args: mlibc_link_args,
-			include_directories: libc_include_dirs,
-			dependencies: libc_deps + rtlib_deps,
-			link_with: [ld_static_lib],
-			link_whole: [libc_sublibs, ld_static_lib],
-			install: true
-		)
-	endif
+	static_cpp_args += [
+		'-DMLIBC_STATIC_BUILD',
+	]
+	# rtlib_deps would make meson bundle freestanding-lgrt into libc.a, where it would clash
+	# with the runtime library that toolchains link static programs with.
+	ld_static_lib = static_library(ld_library_name, rtld_sources,
+		name_prefix: '',
+		c_args: freestanding_hdrs_args,
+		cpp_args: mlibc_c_args + ld_cpp_args + static_cpp_args,
+		link_args: mlibc_link_args,
+		include_directories: rtld_include_dirs,
+		dependencies: rtld_deps,
+		install: false
+	)
+	libc_static = static_library('c', libc_all_sources,
+		c_args: mlibc_c_args,
+		cpp_args: static_cpp_args + ['-fno-stack-protector', libc_cpp_args],
+		link_args: mlibc_link_args,
+		include_directories: libc_include_dirs,
+		dependencies: libc_deps,
+		link_with: [ld_static_lib],
+		link_whole: [libc_sublibs, ld_static_lib],
+		install: true
+	)
+
 	if library_type in ['shared', 'both']
 		ld_shared_lib = shared_library(ld_library_name, rtld_sources + rtld_dso_sources,
 			name_prefix: '',
+			c_args: freestanding_hdrs_args,
 			cpp_args: mlibc_c_args + ld_cpp_args,
 			link_args: mlibc_link_args,
 			include_directories: rtld_include_dirs,
@@ -659,7 +787,12 @@ if not headers_only
 	library('resolv', 'dummy-libs/libresolv/src/dummy.cpp', cpp_args: libc_cpp_args, link_args: mlibc_link_args, install: true)
 	library('dl', 'dummy-libs/libdl/src/dummy.cpp', cpp_args: libc_cpp_args, link_args: mlibc_link_args, install: true)
 	library('ssp', 'dummy-libs/libssp/src/dummy.cpp', cpp_args: libc_cpp_args, link_args: mlibc_link_args, install: true)
-	library('ssp_nonshared', 'dummy-libs/libssp_nonshared/src/dummy.cpp', cpp_args: libc_cpp_args, link_args: mlibc_link_args, install: true)
+	if mlibc_abi >= 8
+		static_library('ssp_nonshared', 'dummy-libs/libssp_nonshared/src/dummy.cpp', cpp_args: libc_cpp_args, link_args: mlibc_link_args, install: true)
+	else
+		# ABI 7 shipped libssp_nonshared as a shared library that binaries depend on.
+		library('ssp_nonshared', 'dummy-libs/libssp_nonshared/src/shared-dummy.cpp', cpp_args: libc_cpp_args, link_args: mlibc_link_args, install: true)
+	endif
 endif
 
 summary_info = {}
@@ -670,16 +803,20 @@ summary(summary_info, bool_yn: true, section: 'tests')
 
 summary_info = {}
 summary_info += {'headers-only': headers_only}
+summary_info += {'ABI': mlibc_abi}
 summary_info += {'POSIX option': get_option('posix_option')}
 summary_info += {'Linux option': get_option('linux_option')}
 summary_info += {'glibc option': get_option('glibc_option')}
 summary_info += {'BSD option': get_option('bsd_option')}
 summary_info += {'debug allocator': get_option('debug_allocator')}
-summary_info += {'libgcc dependency': libgcc_dependency}
+if not headers_only
+	summary_info += {'runtime library': libgcc_dependency ? 'libgcc/compiler-rt' : 'freestanding-lgrt'}
+endif
 summary(summary_info, bool_yn: true, section: 'mlibc options')
 
 if build_tests
 	subdir('tests/')
+	subdir('benchmarks/')
 endif
 
 hdoc = find_program('hdoc', required: false)

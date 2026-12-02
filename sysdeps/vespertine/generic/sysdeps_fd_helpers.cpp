@@ -1,7 +1,7 @@
 #include "sysdeps_shared.hpp"
 #ifndef MLIBC_BUILDING_RTLD
 #include <mlibc/lock.hpp>
-#include <vespertine/pipeline.h>
+#include "vespertine/pipeline.h"
 #endif
 
 namespace mlibc {

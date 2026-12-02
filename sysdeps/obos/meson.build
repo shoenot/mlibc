@@ -92,6 +92,9 @@ if not no_headers
 		'include/abi-bits/sigval.h',
 		'include/abi-bits/utmpx.h',
 		'include/abi-bits/utmp-defines.h',
+		'include/abi-bits/aio.h',
+		'include/abi-bits/sched_param.h',
+        'include/abi-bits/clone-flags.h',
 		subdir: 'abi-bits',
         follow_symlinks: true
 	)
@@ -102,7 +105,7 @@ if not headers_only
     if host_machine.cpu_family() != 'm68k'
         crt = custom_target('crt1',
             build_by_default: true,
-            command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+            command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
             input: host_machine.cpu_family() + '/crt1.S',
             output: 'crt1.o',
             install: true,
@@ -111,7 +114,7 @@ if not headers_only
 
         crt_pie = custom_target('Scrt1',
             build_by_default: true,
-            command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+            command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
             input: host_machine.cpu_family() + '/crt1.S',
             output: 'Scrt1.o',
             install: true,
@@ -120,7 +123,7 @@ if not headers_only
 
         custom_target('crti',
             build_by_default: true,
-            command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+            command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
             input: host_machine.cpu_family() + '/crti.S',
             output: 'crti.o',
             install: true,
@@ -129,7 +132,7 @@ if not headers_only
 
         custom_target('crtn',
             build_by_default: true,
-            command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+            command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
             input: host_machine.cpu_family() + '/crtn.S',
             output: 'crtn.o',
             install: true,
@@ -138,7 +141,7 @@ if not headers_only
     elif host_machine.cpu_family() == 'm68k'
         crt = custom_target('crt1',
             build_by_default: true,
-            command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+            command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
             input: host_machine.cpu_family() + '/crt1.S',
             output: 'crt1.o',
             install: true,
@@ -147,7 +150,7 @@ if not headers_only
 
         custom_target('crti',
             build_by_default: true,
-            command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+            command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
             input: host_machine.cpu_family() + '/crti.S',
             output: 'crti.o',
             install: true,
@@ -156,7 +159,7 @@ if not headers_only
 
         custom_target('crtn',
             build_by_default: true,
-            command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+            command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
             input: host_machine.cpu_family() + '/crtn.S',
             output: 'crtn.o',
             install: true,
@@ -165,7 +168,7 @@ if not headers_only
         
         custom_target('Scrt1',
             build_by_default: true,
-            command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+            command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
             input: host_machine.cpu_family() + '/Scrt1.S',
             output: 'Scrt1.o',
             install: true,

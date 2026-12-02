@@ -7,7 +7,7 @@ namespace mlibc {
 struct ZinniaSysdepTags :
 	LibcLog,
 	LibcPanic,
-	TcbSet,
+	TpSet,
 	FutexTid,
 	FutexWait,
 	FutexWake,
@@ -26,12 +26,15 @@ struct ZinniaSysdepTags :
 	ThreadExit,
 	ClockGet,
 	ClockGetres,
+	ClockSet,
 	Flock,
 	OpenDir,
 	ReadEntries,
 	Write,
 	Pread,
 	Pwrite,
+	Preadv,
+	Pwritev,
 	Access,
 	Faccessat,
 	Dup,
@@ -43,6 +46,8 @@ struct ZinniaSysdepTags :
 	Readlinkat,
 	Rmdir,
 	Ftruncate,
+	Truncate,
+	Fadvise,
 	Fallocate,
 	Unlinkat,
 	Socket,
@@ -79,6 +84,7 @@ struct ZinniaSysdepTags :
 	Waitpid,
 	Fork,
 	Execve,
+	Fexecve,
 	Pselect,
 	GetRusage,
 	GetRlimit,
@@ -87,6 +93,13 @@ struct ZinniaSysdepTags :
 	SetPriority,
 	GetParam,
 	SetParam,
+	GetMaxPriority,
+	GetMinPriority,
+	GetScheduler,
+	SetScheduler,
+	GetSchedparam,
+	SetSchedparam,
+	Times,
 	GetCwd,
 	Chdir,
 	Fchdir,
@@ -111,6 +124,10 @@ struct ZinniaSysdepTags :
 	SetSid,
 	Tcgetattr,
 	Tcsetattr,
+	Tcsendbreak,
+	Tcdrain,
+	Tcflow,
+	Tcflush,
 	Tcgetwinsize,
 	Tcsetwinsize,
 	Pipe,
@@ -121,6 +138,8 @@ struct ZinniaSysdepTags :
 	Sigaction,
 	Sigtimedwait,
 	Kill,
+	Sigqueue,
+	Nice,
 	GetHostname,
 	SetHostname,
 	Mkfifoat,
@@ -133,10 +152,13 @@ struct ZinniaSysdepTags :
 	Sigsuspend,
 	Sigpending,
 	Madvise,
+	PosixMadvise,
 	GetItimer,
 	SetItimer,
 	TimerCreate,
 	TimerSettime,
+	TimerGettime,
+	TimerGetoverrun,
 	TimerDelete,
 	Uname,
 	SetResuid,
@@ -152,8 +174,11 @@ struct ZinniaSysdepTags :
 	Ptsname,
 	IfIndextoname,
 	IfNametoindex,
+	IfNameindex,
+	IfFreeNameindex,
 	Clone,
 	PrepareStack,
+	GetCurrentStackInfo,
 	Reboot,
 	Readv,
 	Writev,
@@ -167,10 +192,15 @@ struct ZinniaSysdepTags :
 	TimerfdGettime,
 	Msync,
 	InetConfigured,
-	Sysconf
+	Sysconf,
+	Pause
 {};
 
 template<typename Tag>
 using Sysdeps = SysdepOf<ZinniaSysdepTags, Tag>;
+
+struct SysdepTraits {
+	static constexpr bool usesRtNetlink = false;
+};
 
 } // namespace mlibc

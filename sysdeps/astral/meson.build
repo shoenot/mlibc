@@ -80,12 +80,16 @@ if not no_headers
 		'include/abi-bits/sockaddr_storage.h',
 		'include/abi-bits/sig-limits.h',
 		'include/abi-bits/sigset_t.h',
+		'include/abi-bits/aio.h',
+		'include/abi-bits/sched_param.h',
+		'include/abi-bits/clone-flags.h',
 		subdir: 'abi-bits',
 		follow_symlinks: true,
 	)
         install_headers(
                 'include/astral/syscall.h',
                 'include/astral/archctl.h',
+                'include/astral/sysctl.h',
                 subdir: 'astral',
                 follow_symlinks: true,
         )
@@ -94,7 +98,7 @@ endif
 if not headers_only
 	crt = custom_target('crt1',
 		build_by_default: true,
-		command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+		command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
 		input: 'crt-x86_64/crt1.S',
 		output: 'crt1.o',
 		install: true,
@@ -103,7 +107,7 @@ if not headers_only
 
         crt_pie = custom_target('Scrt1',
 		build_by_default: true,
-		command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+		command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
 		input: 'crt-x86_64/crt1.S',
 		output: 'Scrt1.o',
 		install: true,
@@ -112,7 +116,7 @@ if not headers_only
 
 	custom_target('crti',
 		build_by_default: true,
-		command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+		command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
 		input: 'crt-x86_64/crti.S',
 		output: 'crti.o',
 		install: true,
@@ -121,7 +125,7 @@ if not headers_only
 
 	custom_target('crtn',
 		build_by_default: true,
-		command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+		command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
 		input: 'crt-x86_64/crtn.S',
 		output: 'crtn.o',
 		install: true,

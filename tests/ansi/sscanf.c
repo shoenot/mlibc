@@ -31,6 +31,7 @@ struct format_test_cases {
 	{"%x", "0xCB7", 0xCB7, T_UINT, 1},
 #if !defined(USE_HOST_LIBC) && !defined(USE_CROSS_LIBC)
 	{"%b", "0b1011", 0b1011, T_UINT, 1},
+	{"%b", "0", 0, T_UINT, 1},
 	{"%b", "0B1011", 0b1011, T_UINT, 1},
 	{"%b", "+0b1011", 0b1011, T_UINT, 1},
 	{"%b", "-0b1011", -0b1011, T_UINT, 1},
@@ -394,6 +395,32 @@ int main() {
 	assert(int_value == 0x1234);
 	assert(sscanf(" -0x1234", "%x", &int_value) == 1);
 	assert(int_value == -0x1234);
+	assert(sscanf("0", "%x", &int_value) == 1);
+	assert(int_value == 0);
+	assert(sscanf("01337", "%x", &int_value) == 1);
+	assert(int_value == 0x1337);
+	assert(sscanf("00xc0ffee", "%x", &int_value) == 1);
+	assert(int_value == 0);
+
+	assert(sscanf("1234ab", "%2x", &int_value) == 1);
+	assert(int_value == 0x12);
+	assert(sscanf("-1234ab", "%3x", &int_value) == 1);
+	assert(int_value == -0x12);
+	assert(sscanf("+1234ab", "%3x", &int_value) == 1);
+	assert(int_value == 0x12);
+	assert(sscanf("0x1234", "%4x", &int_value) == 1);
+	assert(int_value == 0x12);
+	assert(sscanf("0x1234", "%3x", &int_value) == 1);
+	assert(int_value == 0x1);
+	assert(sscanf("-0x1234", "%4x", &int_value) == 1);
+	assert(int_value == -0x1);
+
+#if (!defined(USE_HOST_LIBC) && !defined(USE_CROSS_LIBC)) || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 43)
+	// glibc before 2.42 or 2.43 did not handle prefixes with no following digits correctly
+	assert(sscanf("0x12", "%2x", &int_value) == 0);
+	assert(sscanf("-0x1234", "%3x", &int_value) == 0);
+	assert(sscanf("0xg", "%x%c", &uint_value, char_value) == 0);
+#endif
 
 	assert(sscanf("abc", "abc%n", &int_value) == 0);
 	assert(int_value == 3);
@@ -418,6 +445,11 @@ int main() {
 	float float_value;
 	double double_value;
 	long double long_double_value;
+	assert(sscanf("0", "%lg", &double_value) == 1);
+	assert(double_value == 0.0);
+	assert(sscanf("-0", "%lg", &double_value) == 1);
+	assert(double_value == 0.0 && signbit(double_value));
+	assert(sscanf("0x", "%lg", &double_value) == 0);
 	assert(sscanf("1.123", "%a", &float_value) == 1);
 	assert(float_value >= 1.123f - 0.01 && float_value <= 1.123f + 0.01);
 	assert(sscanf("1.123", "%la", &double_value) == 1);
@@ -511,6 +543,8 @@ int main() {
 	assert(float_value >= .1f - 0.01 && float_value <= .1f + 0.01);
 
 	void* ptr;
+	assert(sscanf("0", "%p", &ptr) == 1);
+	assert(ptr == NULL);
 	assert(sscanf("hello", "%p", &ptr) == 0);
 #if UINTPTR_MAX == UINT64_MAX
 	assert(sscanf("0xabcdef12abcdef12", "%p", &ptr) == 1);
@@ -547,7 +581,7 @@ int main() {
 	assert(sscanf("12,34", "%d", &int_value) == 1);
 	assert(int_value == 12);
 	assert(sscanf("12,34", "%f", &float_value) == 1);
-	// assert(float_value >= 12.34 - 0.01 && float_value <= 12.34 + 0.01);
+	assert(float_value >= 12.34 - 0.01 && float_value <= 12.34 + 0.01);
 
 	assert(sscanf("αβγδ123", "%[α-ω]", char_value) == 1);
 	fprintf(stderr, "'%s'\n", char_value);

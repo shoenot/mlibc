@@ -66,6 +66,9 @@ if not no_headers
 		'include/abi-bits/sockaddr_storage.h',
 		'include/abi-bits/sig-limits.h',
 		'include/abi-bits/sigset_t.h',
+		'include/abi-bits/aio.h',
+		'include/abi-bits/sched_param.h',
+		'include/abi-bits/clone-flags.h',
 		subdir: 'abi-bits',
 		follow_symlinks: true
 	)
@@ -127,13 +130,15 @@ libc_sources += files(
 	'generic/file.cpp',
 	'generic/fork-exec.cpp',
 	'generic/ioctl.cpp',
+	'generic/kvm.cpp',
 	'generic/memory.cpp',
 	'generic/mount.cpp',
 	'generic/net.cpp',
 	'generic/sched.cpp',
 	'generic/signals.cpp',
 	'generic/socket.cpp',
-	'generic/time.cpp'
+	'generic/time.cpp',
+	'generic/thread.cpp',
 )
 libc_sources += [
 	fs_bragi,
@@ -144,20 +149,17 @@ if host_machine.cpu_family() == 'aarch64'
 	libc_sources += files(
 		'aarch64/signals.S',
 		'aarch64/thread_entry.S',
-		'aarch64/thread.cpp'
 	)
 elif host_machine.cpu_family() == 'x86_64'
 	libc_sources += files(
 		'x86_64/signals.S',
 		'x86_64/thread_entry.S',
-		'x86_64/thread.cpp',
 		'x86_64/assembly-asserts.cpp',
 	)
 elif host_machine.cpu_family() == 'riscv64'
 	libc_sources += files(
 		'riscv64/signals.S',
 		'riscv64/thread_entry.S',
-		'riscv64/thread.cpp',
 	)
 else
 	error('Unknown architecture')
@@ -177,7 +179,7 @@ foreach crtthing : crtstuff
 	crt = custom_target(
 		crtthing,
 		build_by_default: true,
-		command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+		command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
 		input: crt_src,
 		output: crtthing + '.o',
 		install: true,

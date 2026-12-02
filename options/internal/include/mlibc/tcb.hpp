@@ -6,6 +6,7 @@
 #include <frg/array.hpp>
 #include <frg/list.hpp>
 #include <mlibc/threads.hpp>
+#include <mlibc/thread.hpp>
 
 #include "elf.hpp"
 
@@ -103,18 +104,6 @@ struct Tcb {
 	mlibc::thread_exit_return returnValue;
 	TcbThreadReturnValue returnValueType;
 
-	struct AtforkHandler {
-		void (*prepare)(void);
-		void (*parent)(void);
-		void (*child)(void);
-
-		AtforkHandler *next;
-		AtforkHandler *prev;
-	};
-
-	AtforkHandler *atforkBegin;
-	AtforkHandler *atforkEnd;
-
 	struct CleanupHandler {
 		void (*func)(void *);
 		void *arg;
@@ -144,6 +133,15 @@ struct Tcb {
 	void *stackAddr;
 	size_t guardSize;
 
+	struct CxaThreadExitHandler {
+		void (*function)(void *);
+		void *argument;
+		void *dsoSymbol;
+		CxaThreadExitHandler *next;
+	};
+
+	CxaThreadExitHandler *cxaThreadExitHandlers;
+
 #ifdef __vespertine__
 	void *tlsAllocation;
 	size_t tlsAllocationSize;
@@ -164,6 +162,29 @@ struct Tcb {
 	}
 };
 
+namespace mlibc {
+	inline Tcb *tp_to_tcb(void *tp) {
+		if constexpr (tlsAboveTp) {
+			return reinterpret_cast<Tcb *>(reinterpret_cast<uintptr_t>(tp) - sizeof(Tcb) + tlsOffsetFromTp);
+		} else {
+			return static_cast<Tcb *>(tp);
+		}
+	}
+
+	inline void *tcb_to_tp(Tcb *tcb) {
+		if constexpr (tlsAboveTp) {
+			return reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(tcb) + sizeof(Tcb) - tlsOffsetFromTp);
+		} else {
+			return static_cast<void *>(tcb);
+		}
+	}
+
+	inline Tcb *get_current_tcb() {
+		void *tp = get_tp();
+		return tp_to_tcb(tp);
+	}
+} // namespace mlibc
+
 // There are a few places where we assume the layout of the TCB:
 #if defined(__x86_64__)
 // GCC expects the stack canary to be at fs:0x28.
@@ -180,25 +201,27 @@ static_assert(offsetof(Tcb, stackCanary) == 0x14);
 // sysdeps/linux/x86/cp_syscall.S uses the offset of cancelBits.
 // It differs from x86_64 for the same reasons as the stack canary.
 static_assert(offsetof(Tcb, cancelBits) == 0x18);
+// options/rtld/x86/runtime.S uses the offset of dtvPointers.
+static_assert(offsetof(Tcb, dtvPointers) == 0x08);
 #elif defined(__aarch64__)
 // The thread pointer on AArch64 points to 16 bytes before the end of the TCB.
 // options/linker/aarch64/runtime.S uses the offset of dtvPointers.
-static_assert(sizeof(Tcb) - offsetof(Tcb, dtvPointers) - TP_TCB_OFFSET == 104);
+static_assert(sizeof(Tcb) - offsetof(Tcb, dtvPointers) - tlsOffsetFromTp == 96);
 // sysdeps/linux/aarch64/cp_syscall.S uses the offset of cancelBits.
-static_assert(sizeof(Tcb) - offsetof(Tcb, cancelBits) - TP_TCB_OFFSET == 80);
+static_assert(sizeof(Tcb) - offsetof(Tcb, cancelBits) - tlsOffsetFromTp == 72);
 #elif defined(__riscv) && __riscv_xlen == 64
 // The thread pointer on RISC-V points to *after* the TCB, and since
 // we need to access specific fields that means that the value in
 // sysdeps/linux/riscv64/cp_syscall.S needs to be updated whenever
 // the struct is expanded.
-static_assert(sizeof(Tcb) - offsetof(Tcb, cancelBits) == 96);
+static_assert(sizeof(Tcb) - offsetof(Tcb, cancelBits) == 88);
 #elif defined (__m68k__)
 // The thread pointer on m68k points to 0x7000 bytes *after* the end of the
 // TCB, so similarly to as on RISC-V, we need to keep the value in
 // sysdeps/linux/m68k/cp_syscall.S up-to-date.
-static_assert(sizeof(Tcb) - offsetof(Tcb, cancelBits) == 0x30);
+static_assert(sizeof(Tcb) - offsetof(Tcb, cancelBits) == 0x2C);
 #elif defined(__loongarch64)
-static_assert(sizeof(Tcb) - offsetof(Tcb, cancelBits) == 96);
+static_assert(sizeof(Tcb) - offsetof(Tcb, cancelBits) == 88);
 #else
 #error "Missing architecture specific code."
 #endif

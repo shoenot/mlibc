@@ -16,14 +16,34 @@ rtld_test_cases = [
 	'scope5',
 	'search-order',
 	'tls_align',
+	'tls_modid',
+	'dlopen-tls-relocation',
+	'concurrent-dlopen',
+	'fork-dlopen',
+	'fork-from-constructor',
+	'iterate-reentrant',
+	'recursive-dlopen',
+	'thread-local-dlerror',
 	'relr',
 	'symver',
 	'fail-load',
 	'dt_symbolic',
 	'no-dt_symbolic',
+	'textrel',
+	'nodlopen',
+	'dlopen-pie',
+	'global',
+	'initfirst',
+	'interpose',
 ]
 
-if host_machine.cpu_family() != 'm68k'
+if host_machine.cpu_family() in ['x86', 'x86_64', 'aarch64']
+	rtld_test_cases += [
+		'tlsdesc',
+	]
+endif
+
+if ifuncs_supported and host_machine.cpu_family() != 'm68k'
 	rtld_test_cases += [
 		'ifunc',
 		'ifunc-dlopen',
@@ -93,7 +113,6 @@ foreach test_name : rtld_test_cases
 
 		exec = executable('host-libc-' + test_name, test_name / 'test.c',
 			link_with: test_native_link_with,
-			dependencies: rtlib_deps,
 			build_rpath: test_rpath,
 			override_options: host_libc_rtld_sanitize_options,
 			c_args: ['-D_GNU_SOURCE', '-DUSE_HOST_LIBC'],

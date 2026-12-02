@@ -28,7 +28,7 @@ SyscallResult invokeThread(HandleID handle, ThreadOp op) {
     if (tid < 0)
         sys_thread_terminate(1);
 
-    if (mlibc::Sysdeps<TcbSet>()(tcb))
+    if (mlibc::Sysdeps<TpSet>()(tcb))
         __builtin_trap();
 
     tcb->invokeThreadFunc(tcb->managedEntry, tcb->managedArg);
@@ -137,7 +137,7 @@ void Sysdeps<ThreadExit>::operator()() {
     exitTcb.selfPointer = &exitTcb;
     exitTcb.tid = tcb->tid;
     exitTcb.stackCanary = tcb->stackCanary;
-    if (Sysdeps<TcbSet>()(&exitTcb))
+    if (Sysdeps<TpSet>()(&exitTcb))
         __builtin_trap();
 
     // Once exited is visible, a concurrent detach may release the original TCB.

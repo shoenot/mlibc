@@ -4,13 +4,21 @@
 #include <mlibc-config.h>
 #include <mlibc/all-sysdeps.hpp>
 #include <mlibc/debug.hpp>
-#include <mlibc/thread.hpp>
+#include <mlibc/thread-types.hpp>
+#include <mlibc/tcb.hpp>
 #include <mlibc/threads.hpp>
 #include <threads.h>
 #include <time.h>
 
+static_assert(sizeof(__mlibc_mutex) == sizeof(mtx_t));
+static_assert(alignof(__mlibc_mutex) == alignof(mtx_t));
+static_assert(sizeof(__mlibc_cond) == sizeof(cnd_t));
+static_assert(alignof(__mlibc_cond) == alignof(cnd_t));
+static_assert(sizeof(__mlibc_once) == sizeof(once_flag));
+static_assert(alignof(__mlibc_once) == alignof(once_flag));
+
 void call_once(once_flag *flag, void (*func)(void)) {
-	mlibc::thread_once(flag, func);
+	mlibc::thread_once(__mlibc_once::from(flag), func);
 }
 
 int thrd_create(thrd_t *thr, thrd_start_t func, void *arg) {
@@ -40,15 +48,8 @@ int thrd_sleep(const struct timespec *duration, struct timespec *remaining) {
 		__ensure(!"Cannot continue without sys_sleep()");
 	}
 
-	if (duration->tv_nsec < 0 || duration->tv_nsec >= 1'000'000'000) {
-#if __MLIBC_POSIX_OPTION
-		errno = EINVAL;
-#endif
-		return -2;
-	}
-
 	struct timespec tmp = *duration;
-	int e = mlibc::sysdep_or_panic<Sleep>(&tmp.tv_sec, &tmp.tv_nsec);
+	int e = mlibc::sysdep_or_panic<Sleep>(CLOCK_REALTIME, &tmp.tv_sec, &tmp.tv_nsec);
 
 	switch (e) {
 		case 0:
@@ -61,6 +62,9 @@ int thrd_sleep(const struct timespec *duration, struct timespec *remaining) {
 #endif
 			return -1;
 		default:
+#if __MLIBC_POSIX_OPTION
+			errno = e;
+#endif
 			return -2;
 	}
 }
@@ -91,29 +95,24 @@ __attribute__((__noreturn__)) void thrd_exit(int ret_val) {
 }
 
 int mtx_init(mtx_t *mtx, int type) {
-	struct __mlibc_mutexattr attr;
-	mlibc::thread_mutexattr_init(&attr);
+	__mlibc_mutexattr attr{};
 
-	if(type & mtx_recursive) {
+	if(type & mtx_recursive)
 		mlibc::thread_mutexattr_settype(&attr, __MLIBC_THREAD_MUTEX_RECURSIVE);
-	}
 
-	int res = mlibc::thread_mutex_init(mtx, &attr) == 0 ? thrd_success : thrd_error;
-	mlibc::thread_mutexattr_destroy(&attr);
-
-	return res;
+	return mlibc::thread_mutex_init(__mlibc_mutex::from(mtx), &attr) == 0 ? thrd_success : thrd_error;
 }
 
 void mtx_destroy(mtx_t *mtx) {
-	mlibc::thread_mutex_destroy(mtx);
+	mlibc::thread_mutex_destroy(__mlibc_mutex::from(mtx));
 }
 
 int mtx_lock(mtx_t *mtx) {
-	return mlibc::thread_mutex_lock(mtx) == 0 ? thrd_success : thrd_error;
+	return mlibc::thread_mutex_lock(__mlibc_mutex::from(mtx)) == 0 ? thrd_success : thrd_error;
 }
 
 int mtx_timedlock(mtx_t *__restrict mtx, const struct timespec *__restrict abstime) {
-	auto ret = mlibc::thread_mutex_timedlock(mtx, abstime, CLOCK_REALTIME);
+	auto ret = mlibc::thread_mutex_timedlock(__mlibc_mutex::from(mtx), abstime, CLOCK_REALTIME);
 
 	switch (ret) {
 		case 0:
@@ -126,7 +125,7 @@ int mtx_timedlock(mtx_t *__restrict mtx, const struct timespec *__restrict absti
 }
 
 int mtx_trylock(mtx_t *mtx) {
-	auto ret = mlibc::thread_mutex_trylock(mtx);
+	auto ret = mlibc::thread_mutex_trylock(__mlibc_mutex::from(mtx));
 	switch (ret) {
 		case 0:
 			return thrd_success;
@@ -138,31 +137,37 @@ int mtx_trylock(mtx_t *mtx) {
 }
 
 int mtx_unlock(mtx_t *mtx) {
-	return mlibc::thread_mutex_unlock(mtx) == 0 ? thrd_success : thrd_error;
+	return mlibc::thread_mutex_unlock(__mlibc_mutex::from(mtx)) == 0 ? thrd_success : thrd_error;
 }
 
 int cnd_init(cnd_t *cond) {
-	return mlibc::thread_cond_init(cond, nullptr) == 0 ? thrd_success : thrd_error;
+	return mlibc::thread_cond_init(__mlibc_cond::from(cond), nullptr) == 0 ? thrd_success : thrd_error;
 }
 
 void cnd_destroy(cnd_t *cond) {
-	mlibc::thread_cond_destroy(cond);
+	mlibc::thread_cond_destroy(__mlibc_cond::from(cond));
 }
 
 int cnd_broadcast(cnd_t *cond) {
-	return mlibc::thread_cond_broadcast(cond) == 0 ? thrd_success : thrd_error;
+	return mlibc::thread_cond_broadcast(__mlibc_cond::from(cond)) == 0 ? thrd_success : thrd_error;
 }
 
 int cnd_signal(cnd_t *cond) {
-	return mlibc::thread_cond_signal(cond) == 0 ? thrd_success : thrd_error;
+	return mlibc::thread_cond_signal(__mlibc_cond::from(cond)) == 0 ? thrd_success : thrd_error;
 }
 
 int cnd_wait(cnd_t *cond, mtx_t *mtx) {
-	return mlibc::thread_cond_timedwait(cond, mtx, nullptr, 0) == 0 ? thrd_success : thrd_error;
+	return mlibc::thread_cond_timedwait(
+	           __mlibc_cond::from(cond), __mlibc_mutex::from(mtx), nullptr, 0
+	       ) == 0
+	           ? thrd_success
+	           : thrd_error;
 }
 
 int cnd_timedwait(cnd_t *__restrict cond, mtx_t *__restrict mutex, const struct timespec *__restrict abstime) {
-	auto ret = mlibc::thread_cond_timedwait(cond, mutex, abstime, CLOCK_REALTIME);
+	auto ret = mlibc::thread_cond_timedwait(
+	    __mlibc_cond::from(cond), __mlibc_mutex::from(mutex), abstime, CLOCK_REALTIME
+	);
 	switch (ret) {
 		case 0:
 			return thrd_success;

@@ -14,16 +14,24 @@
 #include <termios.h>
 #include <unistd.h>
 #include <utmpx.h>
+#include <fcntl.h>
 
 #include <bits/ensure.h>
 #include <mlibc-config.h>
 #include <mlibc/all-sysdeps.hpp>
 #include <mlibc/allocator.hpp>
 #include <mlibc/arch-defs.hpp>
+#include <mlibc/atfork.hpp>
 #include <mlibc/debug.hpp>
+#include <mlibc/dlapi.hpp>
 #include <mlibc/getopt.hpp>
 #include <mlibc/thread.hpp>
 #include <mlibc/utmp.hpp>
+
+// TIOCGPGRP and TIOCSPGRP for default implementations
+#if __MLIBC_LINUX_OPTION || __MLIBC_BSD_OPTION
+#include <sys/ioctl.h>
+#endif
 
 namespace {
 
@@ -292,19 +300,9 @@ int ftruncate(int fd, off_t size) {
 [[gnu::alias("ftruncate")]] int ftruncate64(int fd, off64_t size);
 #endif /* !__MLIBC_LINUX_OPTION */
 
-char *getcwd(char *buffer, size_t size) {
-	if (buffer) {
-		if (size == 0) {
-			errno = EINVAL;
-			return nullptr;
-		}
-	} else if (!buffer) {
-		if (size == 0)
-			size = PATH_MAX;
+namespace {
 
-		buffer = (char *)malloc(size);
-	}
-
+char *getcwd_impl(char *buffer, size_t size) {
 	if constexpr (mlibc::IsImplemented<GetCwd>) {
 		if(int e = mlibc::sysdep_or_panic<GetCwd>(buffer, size); e) {
 			errno = e;
@@ -440,6 +438,35 @@ char *getcwd(char *buffer, size_t size) {
 	return buffer;
 }
 
+} // namespace
+
+char *getcwd(char *buffer, size_t size) {
+	if (buffer) {
+		if (size == 0) {
+			errno = EINVAL;
+			return nullptr;
+		}
+		return getcwd_impl(buffer, size);
+	}
+
+	if (size == 0)
+		size = PATH_MAX;
+
+	buffer = (char *)malloc(size);
+	if (!buffer) {
+		errno = ENOMEM;
+		return nullptr;
+	}
+
+	char *ret = getcwd_impl(buffer, size);
+	if (!ret) {
+		int e = errno;
+		free(buffer);
+		errno = e;
+	}
+	return ret;
+}
+
 int getgroups(int size, gid_t list[]) {
 	int ret;
 	if(int e = mlibc::sysdep_or_enosys<GetGroups>(size, list, &ret); e) {
@@ -453,6 +480,8 @@ long gethostid(void) {
 	mlibc::infoLogger() << "mlibc: " << __FUNCTION__ << " not implemented!" << frg::endlog;
 	return errno = ENOSYS, -1;
 }
+
+static_assert(HOST_NAME_MAX >= _POSIX_HOST_NAME_MAX);
 
 int gethostname(char *buffer, size_t bufsize) {
 	if(auto e = mlibc::sysdep_or_enosys<GetHostname>(buffer, bufsize); e) {
@@ -569,13 +598,12 @@ int linkat(int olddirfd, const char *old_path, int newdirfd, const char *new_pat
 
 // Code take from musl
 int lockf(int fd, int op, off_t size) {
-	struct flock l = {
-		.l_type = F_WRLCK,
-		.l_whence = SEEK_CUR,
-		.l_start = 0,
-		.l_len = size,
-		.l_pid = 0,
-	};
+	struct flock l = {};
+	l.l_type = F_WRLCK;
+	l.l_whence = SEEK_CUR;
+	l.l_start = 0;
+	l.l_len = size;
+	l.l_pid = 0;
 
 	switch(op) {
 		case F_TEST:
@@ -601,11 +629,28 @@ int lockf(int fd, int op, off_t size) {
 
 int nice(int nice) {
 	int new_nice;
-	if(int e = mlibc::sysdep_or_enosys<Nice>(nice, &new_nice); e) {
+	if constexpr (mlibc::IsImplemented<Nice>) {
+		if(int e = mlibc::sysdep_or_enosys<Nice>(nice, &new_nice); e) {
+			errno = e;
+			return -1;
+		}
+		return new_nice;
+	}
+
+	// Like glibc, fall back to implementing nice() via the priority sysdeps.
+	int old_nice;
+	if(int e = mlibc::sysdep_or_enosys<GetPriority>(PRIO_PROCESS, 0, &old_nice); e) {
 		errno = e;
 		return -1;
 	}
-
+	if(int e = mlibc::sysdep_or_enosys<SetPriority>(PRIO_PROCESS, 0, old_nice + nice); e) {
+		errno = e;
+		return -1;
+	}
+	if(int e = mlibc::sysdep_or_enosys<GetPriority>(PRIO_PROCESS, 0, &new_nice); e) {
+		errno = e;
+		return -1;
+	}
 	return new_nice;
 }
 
@@ -844,7 +889,7 @@ constexpr auto staticSysconfValues = [] {
 	    // {_SC_STREAM_MAX, STREAM_MAX},
 	    // {_SC_SYMLOOP_MAX, SYMLOOP_MAX},
 	    // {_SC_TIMER_MAX, TIMER_MAX},
-	    // {_SC_TTY_NAME_MAX, TTY_NAME_MAX},
+	    {_SC_TTY_NAME_MAX, TTY_NAME_MAX},
 	    {_SC_TZNAME_MAX, TZNAME_MAX},
 
 	    {_SC_ADVISORY_INFO, _POSIX_ADVISORY_INFO},
@@ -984,7 +1029,6 @@ long sysconf(int number) {
 		case _SC_GETPW_R_SIZE_MAX:
 			return NSS_BUFLEN_PASSWD;
 		case _SC_GETGR_R_SIZE_MAX:
-			mlibc::infoLogger() << "\e[31mmlibc: sysconf(_SC_GETGR_R_SIZE_MAX) returns fallback value 1024\e[39m" << frg::endlog;
 			return 1024;
 		case _SC_CHILD_MAX:
 			mlibc::infoLogger() << "\e[31mmlibc: sysconf(_SC_CHILD_MAX) returns fallback value 25\e[39m" << frg::endlog;
@@ -1009,23 +1053,52 @@ long sysconf(int number) {
 }
 
 pid_t tcgetpgrp(int fd) {
-	int pgrp, scratch;
-	if(int e = mlibc::sysdep_or_enosys<Ioctl>(fd, TIOCGPGRP, &pgrp, &scratch); e) {
-		errno = e;
-		return -1;
+	pid_t pgrp = -1;
+	if constexpr (mlibc::IsImplemented<Tcgetpgrp>) {
+		if (auto e = mlibc::sysdep_or_enosys<Tcgetpgrp>(fd, &pgrp); e) {
+			errno = e;
+			return -1;
+		}
+		return pgrp;
 	}
 
-	return pgrp;
+	#ifdef TIOCGPGRP
+	if constexpr (mlibc::IsImplemented<Ioctl>) {
+		int scratch;
+		if(int e = mlibc::sysdep_or_enosys<Ioctl>(fd, TIOCGPGRP, &pgrp, &scratch); e) {
+			errno = e;
+			return -1;
+		}
+		return pgrp;
+	}
+	#endif
+	mlibc::sysdep_or_enosys<Tcgetpgrp>(fd, &pgrp);
+	errno = ENOSYS;
+	return -1;
 }
 
 int tcsetpgrp(int fd, pid_t pgrp) {
-	int scratch;
-	if(int e = mlibc::sysdep_or_enosys<Ioctl>(fd, TIOCSPGRP, &pgrp, &scratch); e) {
-		errno = e;
-		return -1;
+	if constexpr (mlibc::IsImplemented<Tcsetpgrp>) {
+		if (auto e = mlibc::sysdep_or_enosys<Tcsetpgrp>(fd, pgrp); e) {
+			errno = e;
+			return -1;
+		}
+		return 0;
 	}
 
-	return 0;
+	#ifdef TIOCSPGRP
+	if constexpr (mlibc::IsImplemented<Ioctl>) {
+		int scratch;
+		if(int e = mlibc::sysdep_or_enosys<Ioctl>(fd, TIOCSPGRP, &pgrp, &scratch); e) {
+			errno = e;
+			return -1;
+		}
+		return 0;
+	}
+	#endif
+	mlibc::sysdep_or_enosys<Tcsetpgrp>(fd, pgrp);
+	errno = ENOSYS;
+	return -1;
 }
 
 int truncate(const char *path, off_t length) {
@@ -1212,7 +1285,7 @@ unsigned int sleep(unsigned int secs) {
 		MLIBC_MISSING_SYSDEP();
 		__ensure(!"Cannot continue without sys_sleep()");
 	}
-	mlibc::sysdep_or_panic<Sleep>(&seconds, &nanos);
+	mlibc::sysdep_or_panic<Sleep>(CLOCK_REALTIME, &seconds, &nanos);
 	return seconds;
 }
 
@@ -1226,7 +1299,7 @@ int usleep(useconds_t usecs) {
 		MLIBC_MISSING_SYSDEP();
 		__ensure(!"Cannot continue without sys_sleep()");
 	}
-	if (int e = mlibc::sysdep_or_panic<Sleep>(&seconds, &nanos); e) {
+	if (int e = mlibc::sysdep_or_panic<Sleep>(CLOCK_REALTIME, &seconds, &nanos); e) {
 		errno = e;
 		return -1;
 	}
@@ -1264,6 +1337,7 @@ int dup3(int oldfd, int newfd, int flags) {
 
 pid_t _Fork(void) {
 	auto self = mlibc::get_current_tcb();
+	auto parent_tid = self->tid;
 	pid_t child;
 	if (int e = mlibc::sysdep_or_enosys<Fork>(&child); e) {
 		errno = e;
@@ -1273,50 +1347,48 @@ pid_t _Fork(void) {
 	// update the cached TID in the TCB
 	if (!child)
 		__atomic_store_n(&self->tid, mlibc::refetch_tid(), __ATOMIC_RELAXED);
+	if (!child)
+		__dlapi_postfork_rebind(parent_tid);
 
 	return child;
 }
 
 pid_t fork(void) {
 	auto self = mlibc::get_current_tcb();
+	auto parent_tid = self->tid;
 	pid_t child;
 
 	MLIBC_CHECK_OR_ENOSYS(mlibc::IsImplemented<Fork>, -1);
 
-	auto hand = self->atforkEnd;
-	while (hand) {
-		if (hand->prepare)
-			hand->prepare();
-
-		hand = hand->prev;
-	}
+	mlibc::atfork_prepare();
+	__dlapi_prefork();
 
 	if(int e = mlibc::sysdep_or_panic<Fork>(&child); e) {
+		__dlapi_postfork_finish();
+		// The parent handlers run even when the fork failed.
+		mlibc::atfork_parent();
 		errno = e;
 		return -1;
 	}
 
-	// update the cached TID in the TCB
-	if (!child)
+	if (!child) {
+		// update the cached TID in the TCB
 		__atomic_store_n(&self->tid, mlibc::refetch_tid(), __ATOMIC_RELAXED);
-
-	hand = self->atforkBegin;
-	while (hand) {
-		if (!child) {
-			if (hand->child)
-				hand->child();
-		} else {
-			if (hand->parent)
-				hand->parent();
-		}
-		hand = hand->next;
+		__dlapi_postfork_rebind(parent_tid);
 	}
+
+	__dlapi_postfork_finish();
+	if (!child)
+		mlibc::atfork_child();
+	else
+		mlibc::atfork_parent();
 
 	return child;
 }
 
 pid_t vfork(void) {
 	auto self = mlibc::get_current_tcb();
+	auto parent_tid = self->tid;
 	pid_t child;
 
 	/*
@@ -1342,6 +1414,8 @@ pid_t vfork(void) {
 	// update the cached TID in the TCB
 	if (!child)
 		__atomic_store_n(&self->tid, mlibc::refetch_tid(), __ATOMIC_RELAXED);
+	if (!child)
+		__dlapi_postfork_rebind(parent_tid);
 
 	return child;
 }

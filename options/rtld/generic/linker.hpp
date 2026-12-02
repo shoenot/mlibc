@@ -33,7 +33,9 @@ enum class LinkerError {
 	notElf,
 	wrongElfType,
 	outOfMemory,
-	invalidProgramHeader
+	invalidProgramHeader,
+	noOpen,
+	pie
 };
 
 uint32_t elf64Hash(frg::string_view string);
@@ -52,17 +54,17 @@ struct ObjectRepository {
 
 	// This is primarily used to create a SharedObject for the RTLD itself.
 	SharedObject *injectObjectFromDts(frg::string_view name,
-			frg::string<MemoryAllocator> path,
+			frg::string<LdsoAllocator> path,
 			uintptr_t base_address, elf_dyn *dynamic, uint64_t rts);
 
 	// This is used to create a SharedObject for the executable that we want to link.
 	SharedObject *injectObjectFromPhdrs(frg::string_view name,
-			frg::string<MemoryAllocator> path, void *phdr_pointer,
+			frg::string<LdsoAllocator> path, void *phdr_pointer,
 			size_t phdr_entry_size, size_t num_phdrs, void *entry_pointer,
 			uint64_t rts);
 
 	SharedObject *injectStaticObject(frg::string_view name,
-			frg::string<MemoryAllocator> path, void *phdr_pointer,
+			frg::string<LdsoAllocator> path, void *phdr_pointer,
 			size_t phdr_entry_size, size_t num_phdrs, void *entry_pointer,
 			uint64_t rts);
 
@@ -78,14 +80,17 @@ struct ObjectRepository {
 
 	SharedObject *findLoadedObject(frg::string_view name);
 
+	// Finds a loaded object by the device/inode of its backing file.
+	SharedObject *findObjectByFileId(dev_t dev, ino_t ino);
+
 	void addObjectToDestructQueue(SharedObject *object);
 	void destructObjects();
 
 	// Used by dl_iterate_phdr: stores objects in the order they are loaded.
-	frg::vector<SharedObject *, MemoryAllocator> loadedObjects;
+	frg::vector<SharedObject *, LdsoAllocator> loadedObjects;
 
 	// Used for breadth-first searching dependencies.
-	frg::vector<SharedObject *, MemoryAllocator> dependencyQueue;
+	frg::vector<SharedObject *, LdsoAllocator> dependencyQueue;
 
 private:
 	void _fetchFromPhdrs(SharedObject *object, void *phdr_pointer,
@@ -98,15 +103,17 @@ private:
 	void _parseVerdef(SharedObject *object);
 	void _parseVerneed(SharedObject *object);
 
+	LinkerError _checkLoadable(SharedObject *object, uint64_t rts);
+
 	void _discoverDependencies(SharedObject *object, Scope *localScope, uint64_t rts);
 
 	void _addLoadedObject(SharedObject *object);
 
 	frg::hash_map<frg::string_view, SharedObject *,
-			frg::hash<frg::string_view>, MemoryAllocator> _nameMap;
+			frg::hash<frg::string_view>, LdsoAllocator> _nameMap;
 
 	// Used for destructing the objects, stores all the objects in the order they are initialized.
-	frg::stack<SharedObject *, MemoryAllocator> _destructQueue;
+	frg::stack<SharedObject *, LdsoAllocator> _destructQueue;
 };
 
 // --------------------------------------------------------
@@ -152,16 +159,21 @@ struct LinkMap {
 
 struct SharedObject {
 	// path is copied
-	SharedObject(const char *name, frg::string<MemoryAllocator> path,
+	SharedObject(const char *name, frg::string<LdsoAllocator> path,
 		bool is_main_object, Scope *localScope, uint64_t object_rts);
 
 	SharedObject(const char *name, const char *path, bool is_main_object,
 		Scope *localScope, uint64_t object_rts);
 
-	frg::string<MemoryAllocator> name;
-	frg::string<MemoryAllocator> path;
-	frg::string<MemoryAllocator> interpreterPath;
+	frg::string<LdsoAllocator> name;
+	frg::string<LdsoAllocator> path;
+	frg::string<LdsoAllocator> interpreterPath;
 	const char *soName;
+
+	dev_t fileDev = 0;
+	ino_t fileIno = 0;
+	bool hasFileId = false;
+
 	bool isMainObject;
 	uint64_t objectRts;
 
@@ -213,10 +225,10 @@ struct SharedObject {
 		elf_version,
 		SymbolVersion,
 		frg::hash<unsigned int>,
-		MemoryAllocator
+		LdsoAllocator
 	> knownVersions;
 	// Versions that this object defines.
-	frg::vector<SymbolVersion, MemoryAllocator> definedVersions;
+	frg::vector<SymbolVersion, LdsoAllocator> definedVersions;
 
 	const char *runPath = nullptr;
 
@@ -226,11 +238,13 @@ struct SharedObject {
 	frg::optional<bool> lazyExplicitAddend;
 
 	bool symbolicResolution;
-	bool eagerBinding;
 	bool haveStaticTls;
+	bool textRelocations = false;
+	uint64_t flags1 = 0;
+	bool isInterposer = false;
 
 	// vector of dependencies
-	frg::vector<SharedObject *, MemoryAllocator> dependencies;
+	frg::vector<SharedObject *, LdsoAllocator> dependencies;
 
 	TlsModel tlsModel;
 	size_t tlsIndex;
@@ -238,6 +252,8 @@ struct SharedObject {
 
 	uint64_t globalRts;
 	bool wasLinked;
+	bool skipRelocation = false;
+	bool skipInit = false;
 
 	bool scheduledForInit;
 	bool onInitStack;
@@ -343,16 +359,20 @@ struct RuntimeTlsMap {
 	// Size of the inital TLS segment.
 	size_t initialLimit;
 
-	// TLS indices.
-	frg::vector<SharedObject *, MemoryAllocator> indices;
+	// TLS indices. These are the module indices of the psABI and hence 1-based:
+	// index zero is reserved and never handed out to an object.
+	frg::vector<SharedObject *, LdsoAllocator> indices;
+
+	// Track all allocated TCBs.
+	frg::vector<Tcb *, LdsoAllocator> tcbs;
 };
 
 extern frg::manual_box<FutexLock> runtimeTlsMapLock;
 extern frg::manual_box<RuntimeTlsMap> runtimeTlsMap;
 
 Tcb *allocateTcb();
-void initTlsObjects(Tcb *tcb, const frg::vector<SharedObject *, MemoryAllocator> &objects, bool checkInitialized);
-void *accessDtv(SharedObject *object);
+void initTlsObjects(Tcb *tcb, const frg::vector<SharedObject *, LdsoAllocator> &objects, bool checkInitialized);
+void *accessDtvIndex(size_t index);
 // Tries to access the DTV, if not allocated, or object doesn't have
 // PT_TLS, return nullptr.
 void *tryAccessDtv(SharedObject *object);
@@ -479,7 +499,7 @@ private:
 	frg::optional<ObjectSymbol> _resolveNext(frg::string_view string, SharedObject *target,
 			frg::optional<SymbolVersion> version);
 public: // TODO: Make this private again. (Was made public for __dlapi_reverse()).
-	frg::vector<SharedObject *, MemoryAllocator> _objects;
+	frg::vector<SharedObject *, LdsoAllocator> _objects;
 };
 
 extern frg::manual_box<Scope> globalScope;
@@ -497,12 +517,15 @@ public:
 
 private:
 	void _buildLinkBfs(SharedObject *root);
-	void _buildTlsMaps();
+	size_t _buildTlsMaps();
+	void _publishTlsMaps(size_t previousSize);
 
 	void _processStaticRelocations(SharedObject *object);
 	void _processLazyRelocations(SharedObject *object);
 
 	void _processRelocations(Relocation &rel);
+
+	void _setTextWritable(SharedObject *object, bool writable);
 
 public:
 	void initObjects(ObjectRepository *repository);
@@ -516,16 +539,10 @@ private:
 	bool _isInitialLink;
 	uint64_t _linkRts;
 
-	frg::vector<SharedObject *, MemoryAllocator> _linkBfs;
+	frg::vector<SharedObject *, LdsoAllocator> _linkBfs;
 
-	frg::vector<SharedObject *, MemoryAllocator> _initQueue;
+	frg::vector<SharedObject *, LdsoAllocator> _initQueue;
 };
-
-// --------------------------------------------------------
-// Namespace scope functions
-// --------------------------------------------------------
-
-extern "C" void pltRelocateStub() __attribute__((__visibility__("hidden")));
 
 // --------------------------------------------------------
 // RTLD interface

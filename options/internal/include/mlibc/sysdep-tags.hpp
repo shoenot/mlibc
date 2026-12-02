@@ -28,10 +28,10 @@ struct ThreadExit { static constexpr bool is_noreturn = true; };
 
 // If *stack is not null, it should point to the lowest addressable byte of the stack.
 // Returns the new stack pointer in *stack and the stack base in *stack_base.
-// int sys_prepare_stack(void **stack, void *entry, void *user_arg, void* tcb, size_t *stack_size, size_t *guard_size, void **stack_base);
+// int sys_prepare_stack(void **stack, void *entry, void *user_arg, void* tp, size_t *stack_size, size_t *guard_size, void **stack_base);
 struct PrepareStack {};
 
-// int sys_clone(void *tcb, pid_t *pid_out, void *stack);
+// int sys_clone(void *tp, pid_t *pid_out, void *stack);
 struct Clone {};
 
 // The kernel allocates, guards, and reclaims the thread stack.
@@ -73,7 +73,7 @@ struct ClockGet {};
 struct ClockSet {};
 // int sys_clock_getres(int clock, time_t *secs, long *nanos);
 struct ClockGetres {};
-// int sys_sleep(time_t *secs, long *nanos);
+// int sys_sleep(clockid_t clockid, time_t *secs, long *nanos);
 struct Sleep {};
 // // In contrast to the isatty() library function, the sysdep function uses return value
 // // zero (and not one) to indicate that the file is a terminal.
@@ -106,9 +106,11 @@ struct Yield {};
 struct GetPid {};
 // int sys_kill(pid_t, int);
 struct Kill {};
+// int sys_tgkill(int tgid, int tid, int sig);
+struct Tgkill {};
 
-// int sys_tcb_set(void *pointer);
-struct TcbSet {};
+// int sys_tp_set(void *pointer);
+struct TpSet {};
 
 #if MLIBC_BUILDING_RTLD
 // int sys_vm_readahead(void *pointer, size_t size);
@@ -156,6 +158,24 @@ struct GetLoadavg {};
 struct Openpty {};
 #endif // __MLIBC_BSD_OPTION
 
+#if __MLIBC_BSD_PROCDESC_OPTION
+#include <abi-bits/signal.h>
+#include <sys/procdesc.h>
+
+// int sys_pdfork(int *fdp, int flags, pid_t *child);
+struct Pdfork {};
+
+// int sys_pdkill(int fd, int sig);
+struct Pdkill {};
+
+// int sys_pdgetpid(int fd, pid_t *pidp);
+struct Pdgetpid {};
+
+// int sys_pdwait(int fd, int *status, int options, struct __wrusage *rusage, siginfo_t *info);
+struct Pdwait {};
+
+#endif /* __MLIBC_BSD_PROCDESC_OPTION */
+
 #if __MLIBC_GLIBC_OPTION
 // int sys_personality(unsigned long persona, int *out);
 struct Personality {};
@@ -175,12 +195,14 @@ struct RiscvFlushIcache {};
 #include <abi-bits/seek-whence.h>
 #include <abi-bits/socklen_t.h>
 #include <abi-bits/vm-flags.h>
+#include <abi-bits/aio.h>
 #include <bits/off_t.h>
 #include <bits/posix/stat.h>
 #include <bits/ssize_t.h>
 #include <fcntl.h>
 #include <mlibc/fsfd_target.hpp>
 #include <mqueue.h>
+#include <net/if.h>
 #include <poll.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -205,6 +227,10 @@ struct Readv {};
 struct Writev {};
 // int sys_pwrite(int fd, const void *buf, size_t n, off_t off, ssize_t *bytes_read);
 struct Pwrite {};
+// int sys_preadv(int fd, const struct iovec *iovs, int iovc, off_t off, ssize_t *bytes_read);
+struct Preadv {};
+// int sys_pwritev(int fd, const struct iovec *iovs, int iovc, off_t off, ssize_t *bytes_written);
+struct Pwritev {};
 // int sys_access(const char *path, int mode);
 struct Access {};
 // int sys_faccessat(int dirfd, const char *pathname, int mode, int flags);
@@ -267,6 +293,10 @@ struct SetEuid {};
 struct SetGid {};
 // int sys_setegid(gid_t egid);
 struct SetEgid {};
+// int sys_setfsuid(uid_t uid, int *out);
+struct SetFsuid {};
+// int sys_setfsgid(gid_t gid, int *out);
+struct SetFsgid {};
 // int sys_getgroups(size_t size, gid_t *list, int *ret);
 struct GetGroups {};
 // int sys_fexecve(int fd, char *const argv[], char *const envp[]);
@@ -351,7 +381,7 @@ struct Mlockall {};
 struct Munlockall {};
 // int sys_mincore(void *addr, size_t length, unsigned char *vec);
 struct Mincore {};
-// int sys_vm_remap(void *pointer, size_t size, size_t new_size, void **window);
+// int sys_vm_remap(void *pointer, size_t size, size_t new_size, int flags, void *new_address, void **window);
 struct VmRemap {};
 // int sys_setsid(pid_t *sid);
 struct SetSid {};
@@ -421,8 +451,6 @@ struct Mknodat {};
 struct Umask {};
 // int sys_before_cancellable_syscall(ucontext_t *uctx);
 struct BeforeCancellableSyscall {};
-// int sys_tgkill(int tgid, int tid, int sig);
-struct Tgkill {};
 // int sys_fchownat(int dirfd, const char *pathname, uid_t owner, gid_t group, int flags);
 struct Fchownat {};
 // int sys_sigaltstack(const stack_t *ss, stack_t *oss);
@@ -481,6 +509,10 @@ struct GetLoginR {};
 struct IfIndextoname {};
 // int sys_if_nametoindex(const char *name, unsigned int *ret);
 struct IfNametoindex {};
+// int sys_if_nameindex(struct if_nameindex **out);
+struct IfNameindex {};
+// void sys_if_freenameindex(struct if_nameindex *ifn);
+struct IfFreeNameindex {};
 // int sys_ptsname(int fd, char *buffer, size_t length);
 struct Ptsname {};
 // int sys_unlockpt(int fd);
@@ -537,12 +569,34 @@ struct Msgsnd {};
 struct MqOpen {};
 // int sys_mq_unlink(const char *name);
 struct MqUnlink {};
-// int sys_mq_receive(mqd_t mqdes, char *msg_ptr, size_t msg_len, unsigned *msg_prio);
+// int sys_mq_receive(mqd_t mqdes, char *msg_ptr, size_t msg_len, unsigned *msg_prio, ssize_t *length);
 struct MqReceive {};
 // int sys_mq_get_attr(mqd_t mqdes, mq_attr *mqstat);
 struct MqGetAttr {};
 // int sys_mq_set_attr(mqd_t mqdes, mq_attr *mqstat, mq_attr *omqstat);
 struct MqSetAttr {};
+// int sys_aio_read(struct aiocb *cb);
+struct AioRead {};
+// int sys_aio_write(struct aiocb *cb);
+struct AioWrite {};
+// int sys_aio_fsync(int op, struct aiocb *cb);
+struct AioFsync {};
+// int sys_aio_listio(int mode, struct aiocb *__restrict const list[], int n, struct sigevent *__restrict sevp);
+struct AioListio {};
+// int sys_aio_suspend(const struct aiocb *const list[], int n, const struct timespec *ts);
+struct AioSuspend {};
+// int sys_aio_cancel(int fildes, struct aiocb *cb, int *result);
+struct AioCancel {};
+// int sys_aio_error(const struct aiocb *cb, int *out);
+struct AioError {};
+// int sys_aio_return(struct aiocb *cb, ssize_t *out);
+struct AioReturn {};
+// int sys_tcgetsid(int fd, pid_t *sid_out);
+struct Tcgetsid {};
+// int tcgetpgrp(int fd, pid_t *pgrp_out);
+struct Tcgetpgrp {};
+// int tcsetpgrp(int fd, pid_t pgrp);
+struct Tcsetpgrp {};
 #endif // __MLIBC_POSIX_OPTION
 
 #if __MLIBC_LINUX_OPTION
@@ -624,6 +678,8 @@ struct Fstatfs {};
 struct Statx {};
 // int sys_getifaddrs(struct ifaddrs **);
 struct Getifaddrs {};
+// void sys_freeifaddrs(struct ifaddrs *ifa);
+struct Freeifaddrs {};
 // int sys_sendfile(int outfd, int infd, off_t *offset, size_t count, ssize_t *out);
 struct Sendfile {};
 // int sys_syncfs(int fd);
@@ -654,6 +710,8 @@ struct MoveMount {};
 struct OpenTree {};
 // int sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off_out, size_t count, unsigned int flags, ssize_t *bytes_copied);
 struct CopyFileRange {};
+// int sys_renameat2(int olddirfd, const char *old_path, int newdirfd, const char *new_path, unsigned int flags);
+struct Renameat2 {};
 #endif // __MLIBC_LINUX_OPTION
 
 #if __MLIBC_LINUX_EPOLL_OPTION

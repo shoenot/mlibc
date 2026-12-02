@@ -70,6 +70,8 @@ if not no_headers
 		'include/abi-bits/utmp-defines.h',
 		'include/abi-bits/utmpx.h',
 		'include/abi-bits/sigset_t.h',
+		'include/abi-bits/aio.h',
+		'include/abi-bits/sched_param.h',
 		subdir: 'abi-bits',
 		follow_symlinks: true
 	)
@@ -80,7 +82,7 @@ endif
 if not headers_only
 	crt = custom_target('crt1',
 		build_by_default: true,
-		command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+		command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
 		input: 'crt1.S',
 		output: 'crt1.o',
 		install: true,

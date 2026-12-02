@@ -52,8 +52,7 @@ int Sysdeps<Sigaction>::operator()(
 
 	// TODO: Respect restorer. __ensure(!(action->sa_flags & SA_RESTORER));
 
-	managarm::posix::CntRequest<SysdepsAllocator> req(getSysdepsAllocator());
-	req.set_request_type(managarm::posix::CntReqType::SIG_ACTION);
+	managarm::posix::SigactionRequest<SysdepsAllocator> req(getSysdepsAllocator());
 	req.set_sig_number(number);
 	if (action) {
 		req.set_mode(1);
@@ -79,7 +78,7 @@ int Sysdeps<Sigaction>::operator()(
 	HEL_CHECK(send_req.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::SigactionResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 
 	if (resp.error() == managarm::posix::Errors::ILLEGAL_REQUEST) {
@@ -162,7 +161,11 @@ int Sysdeps<Sigsuspend>::operator()(const sigset_t *set) {
 	    &seq
 	));
 	__ensure(err == 0);
-	HEL_CHECK(helSyscall1(kHelObserveSuperCall + posix::superSigSuspend, seq));
+
+	err = kHelErrCancelled;
+	while (err == kHelErrCancelled)
+		err = helSyscall1(kHelObserveSuperCall + posix::superSigSuspend, seq);
+
 	HEL_CHECK(helSyscall2_3(
 	    kHelObserveSuperCall + posix::superSigMask, SIG_SETMASK, former, &err, &unused, &unused
 	));
@@ -193,7 +196,10 @@ int Sysdeps<Pause>::operator()() {
 	    helSyscall2_3(kHelObserveSuperCall + posix::superSigMask, SIG_BLOCK, set, &err, &former, &seq)
 	);
 	__ensure(err == 0);
-	HEL_CHECK(helSyscall1(kHelObserveSuperCall + posix::superSigSuspend, seq));
+
+	err = kHelErrCancelled;
+	while (err == kHelErrCancelled)
+		err = helSyscall1(kHelObserveSuperCall + posix::superSigSuspend, seq);
 
 	return EINTR;
 }

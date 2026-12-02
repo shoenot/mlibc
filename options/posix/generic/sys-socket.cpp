@@ -46,6 +46,11 @@ int connect(int fd, const struct sockaddr *addr_ptr, socklen_t addr_len) {
 }
 
 int getpeername(int fd, struct sockaddr *addr_ptr, socklen_t *__restrict addr_length) {
+	if(!addr_length) {
+		errno = EFAULT;
+		return -1;
+	}
+
 	socklen_t actual_length;
 	if(int e = mlibc::sysdep_or_enosys<Peername>(fd, addr_ptr, *addr_length, &actual_length); e) {
 		errno = e;
@@ -56,6 +61,11 @@ int getpeername(int fd, struct sockaddr *addr_ptr, socklen_t *__restrict addr_le
 }
 
 int getsockname(int fd, struct sockaddr *__restrict addr_ptr, socklen_t *__restrict addr_length) {
+	if(!addr_length) {
+		errno = EFAULT;
+		return -1;
+	}
+
 	socklen_t actual_length;
 	if(int e = mlibc::sysdep_or_enosys<Sockname>(fd, addr_ptr, *addr_length, &actual_length); e) {
 		errno = e;
@@ -161,11 +171,6 @@ ssize_t sendto(int fd, const void *buffer, size_t size, int flags,
 }
 
 ssize_t sendmsg(int fd, const struct msghdr *hdr, int flags) {
-	if(hdr->msg_iovlen > IOV_MAX) {
-		errno = EMSGSIZE;
-		return -1;
-	}
-
 	ssize_t length;
 	if(int e = mlibc::sysdep_or_enosys<MsgSend>(fd, hdr, flags, &length); e) {
 		errno = e;

@@ -24,13 +24,14 @@ libc_sources += files(
 	host_machine.cpu_family() / 'assembly-asserts.cpp',
 	'generic/entry.cpp',
 	'generic/sysdeps.cpp',
+	'generic/thread.cpp',
+	host_machine.cpu_family() / 'thread_entry.S'
 )
 
 if get_option('posix_option').allowed()
 	libc_sources += files(
-		'generic/thread.cpp',
+		'generic/posix/aio.cpp',
 		host_machine.cpu_family() / 'cp_syscall.S',
-		host_machine.cpu_family() / 'thread_entry.S'
 	)
 endif
 
@@ -96,6 +97,9 @@ if not no_headers
 		'include/abi-bits/sockaddr_storage.h',
 		'include/abi-bits/sig-limits.h',
 		'include/abi-bits/sigset_t.h',
+		'include/abi-bits/aio.h',
+		'include/abi-bits/sched_param.h',
+		'include/abi-bits/clone-flags.h',
 		subdir: 'abi-bits',
 		follow_symlinks: true
 	)
@@ -120,7 +124,7 @@ endif
 if not headers_only
 	crt = custom_target('crt1',
 		build_by_default: true,
-		command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+		command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
 		input: host_machine.cpu_family() / 'crt-src/crt1.S',
 		output: 'crt1.o',
 		install: true,
@@ -129,7 +133,7 @@ if not headers_only
 
 	crt_pie = custom_target('Scrt1',
 		build_by_default: true,
-		command: c_compiler.cmd_array() + ['-fPIE', '-c', '-o', '@OUTPUT@', '@INPUT@'],
+		command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-fPIE', '-c', '-o', '@OUTPUT@', '@INPUT@'],
 		input: host_machine.cpu_family() / 'crt-src/Scrt1.S',
 		output: 'Scrt1.o',
 		install: true,
@@ -140,7 +144,7 @@ if not headers_only
 	if host_machine.cpu_family() != 'riscv64' and host_machine.cpu_family() != 'loongarch64'
 		custom_target('crti',
 			build_by_default: true,
-			command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+			command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
 			input: host_machine.cpu_family() / 'crt-src/crti.S',
 			output: 'crti.o',
 			install: true,
@@ -149,7 +153,7 @@ if not headers_only
 
 		custom_target('crtn',
 			build_by_default: true,
-			command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+			command: c_compiler.cmd_array() + freestanding_hdrs_args + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
 			input: host_machine.cpu_family() / 'crt-src/crtn.S',
 			output: 'crtn.o',
 			install: true,

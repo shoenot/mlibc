@@ -1,6 +1,7 @@
 #pragma once
 
 #include <mlibc/sysdep-signatures.hpp>
+#include <mlibc/sysdep-traits.hpp>
 
 namespace mlibc {
 
@@ -13,6 +14,8 @@ struct LinuxSysdepTags :
 	Readv,
 	Writev,
 	Pwrite,
+	Preadv,
+	Pwritev,
 	Access,
 	Faccessat,
 	Dup,
@@ -44,6 +47,8 @@ struct LinuxSysdepTags :
 	SetEuid,
 	SetGid,
 	SetEgid,
+	SetFsuid,
+	SetFsgid,
 	GetGroups,
 	Fexecve,
 	Pselect,
@@ -63,6 +68,7 @@ struct LinuxSysdepTags :
 	GetCwd,
 	Chdir,
 	Fchdir,
+	Chroot,
 	Mkdir,
 	Mkdirat,
 	Link,
@@ -117,7 +123,6 @@ struct LinuxSysdepTags :
 	Mknodat,
 	Umask,
 	BeforeCancellableSyscall,
-	Tgkill,
 	Fchownat,
 	Sigaltstack,
 	Sigsuspend,
@@ -165,7 +170,6 @@ struct LinuxSysdepTags :
 	Shmdt,
 	Shmget,
 	InetConfigured,
-	Nice,
 	Msgctl,
 	Msgget,
 	Msgrcv,
@@ -175,6 +179,14 @@ struct LinuxSysdepTags :
 	MqReceive,
 	MqGetAttr,
 	MqSetAttr,
+	AioRead,
+	AioWrite,
+	AioFsync,
+	AioListio,
+	AioSuspend,
+	AioCancel,
+	AioError,
+	AioReturn,
 #endif // __MLIBC_POSIX_OPTION
 
 #if __MLIBC_BSD_OPTION
@@ -221,6 +233,7 @@ struct LinuxSysdepTags :
 	Fstatfs,
 	Statx,
 	Getifaddrs,
+	Freeifaddrs,
 	Sendfile,
 	Syncfs,
 	Unshare,
@@ -236,6 +249,7 @@ struct LinuxSysdepTags :
 	MoveMount,
 	OpenTree,
 	CopyFileRange,
+	Renameat2,
 #endif // __MLIBC_LINUX_OPTION
 
 #if __MLIBC_LINUX_EPOLL_OPTION
@@ -276,16 +290,14 @@ struct LinuxSysdepTags :
 	VmMap,
 	VmUnmap,
 	VmProtect,
-	TcbSet,
+	TpSet,
 #if MLIBC_BUILDING_RTLD
 	// Not supported: VmReadahead,
 #endif
 	Exit,
 	ThreadExit,
-#if __MLIBC_POSIX_OPTION
 	PrepareStack,
 	Clone,
-#endif // __MLIBC_POSIX_OPTION
 	FutexWait,
 	FutexWake,
 	Open,
@@ -313,10 +325,15 @@ struct LinuxSysdepTags :
 	Execve,
 	Yield,
 	GetPid,
-	Kill
+	Kill,
+	Tgkill
 {};
 
 template<typename Tag>
 using Sysdeps = SysdepOf<LinuxSysdepTags, Tag>;
+
+struct SysdepTraits {
+	static constexpr bool usesRtNetlink = true;
+};
 
 } // namespace mlibc

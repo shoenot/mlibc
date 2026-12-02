@@ -12,7 +12,7 @@ struct VespertineSysdepTags :
     Sigprocmask,
     Isatty,
     Write,
-    TcbSet,
+    TpSet,
     AnonAllocate,
     AnonFree,
     Seek,
@@ -61,5 +61,9 @@ struct VespertineSysdepTags :
 
 template<typename Tag>
 using Sysdeps = SysdepOf<VespertineSysdepTags, Tag>;
+
+struct SysdepTraits {
+    static constexpr bool usesRtNetlink = false;
+};
 
 } // namespace mlibc

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <elf.h>
+#include <stddef.h>
 
 #define ELF_CLASS ELFCLASS64
 #define ELF_MACHINE EM_LOONGARCH
@@ -38,11 +39,15 @@ using elf_vernaux = Elf64_Vernaux;
 #define R_TLS_DTPMOD R_LARCH_TLS_DTPMOD64
 #define R_TLS_DTPREL R_LARCH_TLS_DTPREL64
 #define R_TLS_TPREL R_LARCH_TLS_TPREL64
+// #define R_TLS_TPREL_NEG
 // There appears to be no R_TLSDESC-equivalent
 
 struct ifunc_arg {
 	unsigned long _size;
 	unsigned long _hwcap;
 };
+
+constexpr inline bool tlsAboveTp = true;
+constexpr inline uintptr_t tlsOffsetFromTp = 0;
 
 using ifunc_handler = elf_addr (*)(ifunc_arg *);

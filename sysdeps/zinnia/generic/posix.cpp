@@ -2,15 +2,21 @@
 #include <abi-bits/pid_t.h>
 #include <errno.h>
 #include <frg/logging.hpp>
+#include <ifaddrs.h>
 #include <mlibc/all-sysdeps.hpp>
 #include <mlibc/debug.hpp>
 #include <mlibc/tcb.hpp>
 #include <net/if.h>
+#include <netinet/in.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/times.h>
+#include <time.h>
 #include <zinnia/syscall.hpp>
 
 namespace mlibc {
@@ -43,6 +49,13 @@ int Sysdeps<ClockGetres>::operator()(int clock, time_t *secs, long *nanos) {
 	*secs = ts.tv_sec;
 	*nanos = ts.tv_nsec;
 	return 0;
+}
+
+int Sysdeps<ClockSet>::operator()(int clock, time_t secs, long nanos) {
+	struct timespec ts;
+	ts.tv_sec = secs;
+	ts.tv_nsec = nanos;
+	return zinnia_syscall(SYSCALL_CLOCK_SET, clock, (size_t)&ts).error;
 }
 
 int Sysdeps<Flock>::operator()(int fd, int options) {
@@ -85,20 +98,41 @@ int Sysdeps<Write>::operator()(int fd, const void *buf, size_t count, ssize_t *b
 	return sysdep<Writev>(fd, &iov, 1, bytes_written);
 }
 
-int Sysdeps<Pread>::operator()(int fd, void *buf, size_t n, off_t off, ssize_t *bytes_read) {
-	auto r = zinnia_syscall(SYSCALL_PREAD, fd, (size_t)buf, n, off);
+int Sysdeps<Preadv>::operator()(
+    int fd, const struct iovec *iovs, int iovc, off_t off, ssize_t *bytes_read
+) {
+	if (iovc < 0 || off < 0)
+		return EINVAL;
+
+	auto r = zinnia_syscall(SYSCALL_PREADV, fd, (uint64_t)iovs, (size_t)iovc, (uint64_t)off);
 	if (r.error)
 		return r.error;
 	*bytes_read = r.value;
 	return 0;
 }
 
-int Sysdeps<Pwrite>::operator()(int fd, const void *buf, size_t n, off_t off, ssize_t *bytes_read) {
-	auto r = zinnia_syscall(SYSCALL_PWRITE, fd, (size_t)buf, n, off);
+int Sysdeps<Pwritev>::operator()(
+    int fd, const struct iovec *iovs, int iovc, off_t off, ssize_t *bytes_written
+) {
+	if (iovc < 0 || off < 0)
+		return EINVAL;
+
+	auto r = zinnia_syscall(SYSCALL_PWRITEV, fd, (uint64_t)iovs, (size_t)iovc, (uint64_t)off);
 	if (r.error)
 		return r.error;
-	*bytes_read = r.value;
+	*bytes_written = r.value;
 	return 0;
+}
+
+int Sysdeps<Pread>::operator()(int fd, void *buf, size_t n, off_t off, ssize_t *bytes_read) {
+	const struct iovec iov = {buf, n};
+	return sysdep<Preadv>(fd, &iov, 1, off, bytes_read);
+}
+
+int
+Sysdeps<Pwrite>::operator()(int fd, const void *buf, size_t n, off_t off, ssize_t *bytes_written) {
+	const struct iovec iov = {const_cast<void *>(buf), n};
+	return sysdep<Pwritev>(fd, &iov, 1, off, bytes_written);
 }
 
 int Sysdeps<Access>::operator()(const char *path, int mode) {
@@ -161,6 +195,14 @@ int Sysdeps<Rmdir>::operator()(const char *path) {
 
 int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
 	return zinnia_syscall(SYSCALL_FTRUNCATE, fd, size).error;
+}
+
+int Sysdeps<Truncate>::operator()(const char *path, off_t length) {
+	return zinnia_syscall(SYSCALL_TRUNCATE, (size_t)path, length).error;
+}
+
+int Sysdeps<Fadvise>::operator()(int fd, off_t offset, off_t length, int advice) {
+	return zinnia_syscall(SYSCALL_FADVISE, fd, offset, length, advice).error;
 }
 
 int Sysdeps<Fallocate>::operator()(int fd, off_t offset, size_t size) {
@@ -311,7 +353,9 @@ int Sysdeps<SetGroups>::operator()(size_t size, const gid_t *list) {
 	return zinnia_syscall(SYSCALL_SETGROUPS, size, (size_t)list).error;
 }
 
-int Sysdeps<Sleep>::operator()(time_t *secs, long *nanos) {
+int Sysdeps<Sleep>::operator()(clockid_t clockid, time_t *secs, long *nanos) {
+	if (clockid != CLOCK_REALTIME && clockid != CLOCK_TAI && clockid != CLOCK_MONOTONIC)
+		return EINVAL;
 	struct timespec req = {.tv_sec = *secs, .tv_nsec = *nanos};
 	struct timespec rem = {};
 	auto r = zinnia_syscall(SYSCALL_SLEEP, (size_t)&req, (size_t)&rem);
@@ -326,12 +370,8 @@ void Sysdeps<Yield>::operator()() { zinnia_syscall(SYSCALL_YIELD); }
 
 int
 Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusage *ru, pid_t *ret_pid) {
-	if (ru) {
-		mlibc::infoLogger() << "mlibc: struct rusage in sys_waitpid is unsupported" << frg::endlog;
-		return ENOSYS;
-	}
 again:
-	auto r = zinnia_syscall(SYSCALL_WAITPID, pid, (size_t)status, flags);
+	auto r = zinnia_syscall(SYSCALL_WAITPID, pid, (size_t)status, flags, (size_t)ru);
 	if (r.error) {
 		if (r.error == EINTR)
 			goto again;
@@ -351,6 +391,10 @@ int Sysdeps<Fork>::operator()(pid_t *child) {
 
 int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *const envp[]) {
 	return zinnia_syscall(SYSCALL_EXECVE, (size_t)path, (size_t)argv, (size_t)envp).error;
+}
+
+int Sysdeps<Fexecve>::operator()(int fd, char *const argv[], char *const envp[]) {
+	return zinnia_syscall(SYSCALL_FEXECVE, fd, (size_t)argv, (size_t)envp).error;
 }
 
 int Sysdeps<Pselect>::operator()(
@@ -459,6 +503,80 @@ int Sysdeps<GetParam>::operator()(pid_t pid, struct sched_param *param) {
 
 int Sysdeps<SetParam>::operator()(pid_t pid, const struct sched_param *param) {
 	return zinnia_syscall(SYSCALL_SCHED_SETPARAM, pid, (size_t)param).error;
+}
+
+int Sysdeps<GetMaxPriority>::operator()(int policy, int *out) {
+	if (policy != SCHED_OTHER)
+		return EINVAL;
+	struct sched_param param;
+	if (int e = sysdep<GetParam>(0, &param); e)
+		return e;
+	*out = param.sched_priority_max;
+	return 0;
+}
+
+int Sysdeps<GetMinPriority>::operator()(int policy, int *out) {
+	if (policy != SCHED_OTHER)
+		return EINVAL;
+	struct sched_param param;
+	if (int e = sysdep<GetParam>(0, &param); e)
+		return e;
+	*out = param.sched_priority_min;
+	return 0;
+}
+
+int Sysdeps<GetScheduler>::operator()(pid_t pid, int *policy) {
+	struct sched_param param;
+	if (int e = sysdep<GetParam>(pid, &param); e)
+		return e;
+	*policy = SCHED_OTHER;
+	return 0;
+}
+
+int Sysdeps<SetScheduler>::operator()(pid_t pid, int policy, const struct sched_param *param) {
+	if (policy != SCHED_OTHER)
+		return EINVAL;
+	return sysdep<SetParam>(pid, param);
+}
+
+int Sysdeps<GetSchedparam>::operator()(void *, int *policy, struct sched_param *param) {
+	if (int e = sysdep<GetParam>(0, param); e)
+		return e;
+	*policy = SCHED_OTHER;
+	return 0;
+}
+
+int Sysdeps<SetSchedparam>::operator()(void *, int policy, const struct sched_param *param) {
+	if (policy != SCHED_OTHER)
+		return EINVAL;
+	return sysdep<SetParam>(0, param);
+}
+
+int Sysdeps<Times>::operator()(struct tms *tms, clock_t *out) {
+	long hz;
+	if (int e = sysdep<Sysconf>(_SC_CLK_TCK, &hz); e)
+		return e;
+
+	struct rusage self, children;
+	if (int e = sysdep<GetRusage>(RUSAGE_SELF, &self); e)
+		return e;
+	if (int e = sysdep<GetRusage>(RUSAGE_CHILDREN, &children); e)
+		return e;
+
+	time_t secs;
+	long nanos;
+	if (int e = sysdep<ClockGet>(CLOCK_MONOTONIC, &secs, &nanos); e)
+		return e;
+
+	auto ticks = [hz](const struct timeval &tv) {
+		return (clock_t)tv.tv_sec * hz + (clock_t)tv.tv_usec * hz / 1000000;
+	};
+	tms->tms_utime = ticks(self.ru_utime);
+	tms->tms_stime = ticks(self.ru_stime);
+	tms->tms_cutime = ticks(children.ru_utime);
+	tms->tms_cstime = ticks(children.ru_stime);
+	*out = (clock_t)secs * hz + (clock_t)nanos * hz / 1000000000;
+	return 0;
 }
 
 int Sysdeps<GetCwd>::operator()(char *buffer, size_t size) {
@@ -590,6 +708,27 @@ int Sysdeps<Tcsetattr>::operator()(int fd, int optional_action, const struct ter
 	return sysdep<Ioctl>(fd, req, (void *)attr, &ret);
 }
 
+int Sysdeps<Tcsendbreak>::operator()(int fd, int) {
+	// Like Linux, we ignore the duration and always send a break of the default length.
+	int ret;
+	return sysdep<Ioctl>(fd, TCSBRK, (void *)0, &ret);
+}
+
+int Sysdeps<Tcdrain>::operator()(int fd) {
+	int ret;
+	return sysdep<Ioctl>(fd, TCSBRK, (void *)1, &ret);
+}
+
+int Sysdeps<Tcflow>::operator()(int fd, int action) {
+	int ret;
+	return sysdep<Ioctl>(fd, TCXONC, (void *)(uintptr_t)action, &ret);
+}
+
+int Sysdeps<Tcflush>::operator()(int fd, int queue) {
+	int ret;
+	return sysdep<Ioctl>(fd, TCFLSH, (void *)(uintptr_t)queue, &ret);
+}
+
 int Sysdeps<Tcgetwinsize>::operator()(int fd, struct winsize *winsz) {
 	int result;
 	return sysdep<Ioctl>(fd, TIOCGWINSZ, winsz, &result);
@@ -623,7 +762,7 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
 	ts.tv_sec = timeout / 1000;
 	ts.tv_nsec = (timeout % 1000) * 1000000;
 
-	return sysdep<Ppoll>(fds, count, timeout != -1 ? &ts : NULL, NULL, num_events);
+	return sysdep<Ppoll>(fds, count, timeout != -1 ? &ts : nullptr, nullptr, num_events);
 }
 
 int Sysdeps<Ioctl>::operator()(int fd, unsigned long request, void *arg, int *result) {
@@ -669,6 +808,27 @@ int Sysdeps<Sigtimedwait>::operator()(
 
 int Sysdeps<Kill>::operator()(pid_t pid, int signal) {
 	return zinnia_syscall(SYSCALL_KILL, pid, signal).error;
+}
+
+int Sysdeps<Sigqueue>::operator()(pid_t pid, int sig, const union sigval val) {
+	return zinnia_syscall(SYSCALL_SIGQUEUE, pid, sig, (size_t)val.sival_ptr).error;
+}
+
+int Sysdeps<Nice>::operator()(int inc, int *new_nice) {
+	auto r = zinnia_syscall(SYSCALL_GETPRIORITY, PRIO_PROCESS, 0);
+	if (r.error)
+		return r.error;
+
+	int target = (int)r.value + inc;
+	if (int e = zinnia_syscall(SYSCALL_SETPRIORITY, PRIO_PROCESS, 0, target).error)
+		return e;
+
+	auto updated = zinnia_syscall(SYSCALL_GETPRIORITY, PRIO_PROCESS, 0);
+	if (updated.error)
+		return updated.error;
+
+	*new_nice = (int)updated.value;
+	return 0;
 }
 
 int Sysdeps<GetHostname>::operator()(char *buffer, size_t bufsize) {
@@ -740,6 +900,10 @@ int Sysdeps<Madvise>::operator()(void *addr, size_t length, int advice) {
 	return zinnia_syscall(SYSCALL_MADVISE, (size_t)addr, length, advice).error;
 }
 
+int Sysdeps<PosixMadvise>::operator()(void *addr, size_t length, int advice) {
+	return zinnia_syscall(SYSCALL_MADVISE, (size_t)addr, length, advice).error;
+}
+
 int Sysdeps<GetItimer>::operator()(int which, struct itimerval *curr_value) {
 	return zinnia_syscall(SYSCALL_ITIMER_GET, which, (size_t)curr_value).error;
 }
@@ -760,6 +924,18 @@ int Sysdeps<TimerSettime>::operator()(
     timer_t t, int flags, const struct itimerspec *__restrict val, struct itimerspec *__restrict old
 ) {
 	return zinnia_syscall(SYSCALL_TIMER_SET, (size_t)t, flags, (size_t)val, (size_t)old).error;
+}
+
+int Sysdeps<TimerGettime>::operator()(timer_t t, struct itimerspec *val) {
+	return zinnia_syscall(SYSCALL_TIMER_GET, (size_t)t, (size_t)val).error;
+}
+
+int Sysdeps<TimerGetoverrun>::operator()(timer_t t, int *out) {
+	auto r = zinnia_syscall(SYSCALL_TIMER_GETOVERRUN, (size_t)t);
+	if (r.error)
+		return r.error;
+	*out = (int)r.value;
+	return 0;
 }
 
 int Sysdeps<TimerDelete>::operator()(timer_t t) {
@@ -797,7 +973,7 @@ int Sysdeps<SetRegid>::operator()(gid_t rgid, gid_t egid) {
 
 int Sysdeps<Unlockpt>::operator()(int fd) {
 	int unlock = 0;
-	if (int e = sysdep<Ioctl>(fd, TIOCSPTLCK, &unlock, NULL); e)
+	if (int e = sysdep<Ioctl>(fd, TIOCSPTLCK, &unlock, nullptr); e)
 		return e;
 	return 0;
 }
@@ -818,7 +994,7 @@ int Sysdeps<Waitid>::operator()(idtype_t idtype, id_t id, siginfo_t *info, int o
 
 int Sysdeps<Ptsname>::operator()(int fd, char *buffer, size_t length) {
 	int index;
-	if (int e = sysdep<Ioctl>(fd, TIOCGPTN, &index, NULL); e)
+	if (int e = sysdep<Ioctl>(fd, TIOCGPTN, &index, nullptr); e)
 		return e;
 	if ((size_t)snprintf(buffer, length, "/dev/pts/%d", index) >= length) {
 		return ERANGE;
@@ -836,7 +1012,7 @@ int Sysdeps<IfIndextoname>::operator()(unsigned int index, char *name) {
 	struct ifreq ifr;
 	ifr.ifr_ifindex = index;
 
-	int ret = sysdep<Ioctl>(fd, SIOCGIFNAME, &ifr, NULL);
+	int ret = sysdep<Ioctl>(fd, SIOCGIFNAME, &ifr, nullptr);
 	close(fd);
 
 	if (ret) {
@@ -860,7 +1036,7 @@ int Sysdeps<IfNametoindex>::operator()(const char *name, unsigned int *ret) {
 	struct ifreq ifr;
 	strncpy(ifr.ifr_name, name, sizeof ifr.ifr_name);
 
-	r = sysdep<Ioctl>(fd, SIOCGIFINDEX, &ifr, NULL);
+	r = sysdep<Ioctl>(fd, SIOCGIFINDEX, &ifr, nullptr);
 	close(fd);
 
 	if (r) {
@@ -872,12 +1048,97 @@ int Sysdeps<IfNametoindex>::operator()(const char *name, unsigned int *ret) {
 	return 0;
 }
 
+int Sysdeps<IfNameindex>::operator()(struct if_nameindex **out) {
+	int fd;
+	if (int e = sysdep<Socket>(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0, &fd); e)
+		return e;
+
+	struct ifconf ifc;
+	memset(&ifc, 0, sizeof(ifc));
+	if (int e = sysdep<Ioctl>(fd, SIOCGIFCONF, &ifc, nullptr); e) {
+		sysdep<Close>(fd);
+		return e;
+	}
+
+	struct ifreq *reqs = nullptr;
+	if (ifc.ifc_len > 0) {
+		reqs = (struct ifreq *)malloc(ifc.ifc_len);
+		if (!reqs) {
+			sysdep<Close>(fd);
+			return ENOMEM;
+		}
+		ifc.ifc_req = reqs;
+		if (int e = sysdep<Ioctl>(fd, SIOCGIFCONF, &ifc, nullptr); e) {
+			free(reqs);
+			sysdep<Close>(fd);
+			return e;
+		}
+	}
+
+	size_t count = (size_t)ifc.ifc_len / sizeof(struct ifreq);
+	auto list = (struct if_nameindex *)calloc(count + 1, sizeof(struct if_nameindex));
+	if (!list) {
+		free(reqs);
+		sysdep<Close>(fd);
+		return ENOMEM;
+	}
+
+	size_t n = 0;
+	for (size_t i = 0; i < count; i++) {
+		if (sysdep<Ioctl>(fd, SIOCGIFINDEX, &reqs[i], nullptr))
+			continue;
+		list[n].if_name = strndup(reqs[i].ifr_name, IFNAMSIZ);
+		if (!list[n].if_name) {
+			free(reqs);
+			sysdep<Close>(fd);
+			sysdep<IfFreeNameindex>(list);
+			return ENOMEM;
+		}
+		list[n].if_index = reqs[i].ifr_ifindex;
+		n++;
+	}
+
+	free(reqs);
+	sysdep<Close>(fd);
+	*out = list;
+	return 0;
+}
+
+void Sysdeps<IfFreeNameindex>::operator()(struct if_nameindex *ifn) {
+	if (!ifn)
+		return;
+	for (auto p = ifn; p->if_index || p->if_name; p++)
+		free(p->if_name);
+	free(ifn);
+}
+
 int Sysdeps<InetConfigured>::operator()(bool *ipv4, bool *ipv6) {
-	// TODO
 	if (ipv4)
-		*ipv4 = true;
+		*ipv4 = false;
 	if (ipv6)
 		*ipv6 = false;
+
+	struct ifaddrs *ifaddr = nullptr;
+	if (getifaddrs(&ifaddr) != 0)
+		return 0;
+
+	for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+		if (!ifa->ifa_addr || !ifa->ifa_name)
+			continue;
+		if (!strncmp(ifa->ifa_name, "lo", IF_NAMESIZE))
+			continue;
+
+		if (ifa->ifa_addr->sa_family == AF_INET) {
+			auto *in = reinterpret_cast<struct sockaddr_in *>(ifa->ifa_addr);
+			if (in->sin_addr.s_addr != 0 && ipv4)
+				*ipv4 = true;
+		} else if (ifa->ifa_addr->sa_family == AF_INET6) {
+			if (ipv6)
+				*ipv6 = true;
+		}
+	}
+
+	freeifaddrs(ifaddr);
 	return 0;
 }
 
@@ -888,5 +1149,7 @@ int Sysdeps<Sysconf>::operator()(int num, long *ret) {
 	*ret = r.value;
 	return 0;
 }
+
+int Sysdeps<Pause>::operator()() { return sysdep<Ppoll>(nullptr, 0, nullptr, nullptr, nullptr); }
 
 } // namespace mlibc

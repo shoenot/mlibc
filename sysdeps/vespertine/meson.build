@@ -50,7 +50,9 @@ if not headers_only
     endif
 
     vespertine_libdir = vespertine_root / 'System' / 'Libraries'
-    libc_include_dirs += include_directories(vespertine_root / 'System' / 'Headers')
+    libc_deps += declare_dependency(compile_args: [
+        '-iquote', vespertine_root / 'System' / 'Headers',
+    ])
     libc_deps += c_compiler.find_library(
         'vespertine',
         dirs: [vespertine_libdir],
@@ -93,6 +95,8 @@ if not no_headers
 		'include/abi-bits/sig-limits.h',
 		'include/abi-bits/suseconds_t.h',
 		'include/abi-bits/access.h',
+        'include/abi-bits/aio.h',
+        'include/abi-bits/sched_param.h',
 		'include/abi-bits/socklen_t.h',
 		'include/abi-bits/socket.h',
 		'include/abi-bits/poll.h',

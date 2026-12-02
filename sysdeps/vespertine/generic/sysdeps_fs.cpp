@@ -239,7 +239,11 @@ int Sysdeps<ReadEntries>::operator()(int fd, void *buffer, size_t max_size, size
 
     size_t emitted = 0;
     directory_stream::Schema schema;
+#ifdef MLIBC_BUILDING_RTLD
+    frg::vector<uint8_t, LdsoAllocator> payload{getLdsoAllocator()};
+#else
     frg::vector<uint8_t, MemoryAllocator> payload{getAllocator()};
+#endif
     auto read_exact = [read_end](void *data, size_t size) -> int {
         bool eof = false;
         int error = read_exact_handle(read_end, data, size, &eof);

@@ -26,8 +26,6 @@
 #include <posix.frigg_bragi.hpp>
 #include <protocols/posix/supercalls.hpp>
 
-extern "C" void __dlapi_postfork();
-
 namespace mlibc {
 
 pid_t Sysdeps<FutexTid>::operator()() {
@@ -80,8 +78,7 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
 		return ENOSYS;
 	}
 
-	managarm::posix::CntRequest<SysdepsAllocator> req(getSysdepsAllocator());
-	req.set_request_type(managarm::posix::CntReqType::WAIT);
+	managarm::posix::WaitRequest<SysdepsAllocator> req(getSysdepsAllocator());
 	req.set_pid(pid);
 	req.set_flags(flags);
 	req.set_cancellation_id(allocateCancellationId());
@@ -89,7 +86,6 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
 	auto [offer, send_head, recv_resp] = exchangeMsgsSyncCancellable(
 	    getPosixLane(),
 	    req.cancellation_id(),
-	    -1,
 	    helix_ng::offer(
 	        helix_ng::sendBragiHeadOnly(req, getSysdepsAllocator()), helix_ng::recvInline()
 	    )
@@ -99,7 +95,7 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::WaitResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	if (resp.error() != managarm::posix::Errors::SUCCESS)
 		return resp.error() | toErrno;
@@ -109,7 +105,7 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
 		return 0;
 
 	if (status)
-		*status = resp.mode();
+		*status = resp.status();
 
 	if (ru != nullptr) {
 		ru->ru_utime.tv_sec = resp.ru_user_time() / 1'000'000'000;
@@ -146,22 +142,11 @@ int Sysdeps<Waitid>::operator()(idtype_t idtype, id_t id, siginfo_t *info, int o
 	if (resp.error() != managarm::posix::Errors::SUCCESS)
 		return resp.error() | toErrno;
 
+	info->si_signo = resp.signo();
 	info->si_pid = resp.pid();
 	info->si_uid = resp.uid();
-	info->si_code = resp.sig_code();
-	switch (info->si_code) {
-		case CLD_EXITED:
-			info->si_status = WEXITSTATUS(resp.sig_status());
-			break;
-		case CLD_KILLED:
-		case CLD_DUMPED:
-		case CLD_STOPPED:
-			info->si_signo = WSTOPSIG(resp.sig_status());
-			break;
-		case CLD_CONTINUED:
-			info->si_signo = SIGCHLD;
-			break;
-	}
+	info->si_code = resp.code();
+	info->si_status = resp.status();
 	return 0;
 }
 
@@ -176,10 +161,15 @@ void Sysdeps<Yield>::operator()() {
 	HEL_CHECK(helYield());
 }
 
-int Sysdeps<Sleep>::operator()(time_t *secs, long *nanos) {
+int Sysdeps<Sleep>::operator()(clockid_t clockid, time_t *secs, long *nanos) {
 	SignalGuard sguard;
 	// TODO: this only handles cancellations up to this point; the syscall does not get cancelled
 	mlibc::thread_testcancel();
+
+	if (clockid != CLOCK_REALTIME && clockid != CLOCK_TAI && clockid != CLOCK_MONOTONIC)
+		return EINVAL;
+	if (*secs < 0 || *nanos < 0 || *nanos > 999999999)
+		return EINVAL;
 
 	globalQueue.trim();
 
@@ -222,7 +212,6 @@ int Sysdeps<Fork>::operator()(pid_t *child) {
 	if (!out) {
 		clearCachedInfos();
 		globalQueue.recreateQueue();
-		__dlapi_postfork();
 	}
 
 	res = sigprocmask(SIG_SETMASK, &former_sigset, nullptr);
@@ -275,10 +264,10 @@ gid_t Sysdeps<GetGid>::operator()() {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::GetGidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	__ensure(resp.error() == managarm::posix::Errors::SUCCESS);
-	return resp.uid();
+	return resp.gid();
 }
 
 int Sysdeps<SetGid>::operator()(gid_t gid) {
@@ -299,7 +288,7 @@ int Sysdeps<SetGid>::operator()(gid_t gid) {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::SetGidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	if (resp.error() != managarm::posix::Errors::SUCCESS)
 		return resp.error() | toErrno;
@@ -323,10 +312,10 @@ gid_t Sysdeps<GetEgid>::operator()() {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::GetEgidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	__ensure(resp.error() == managarm::posix::Errors::SUCCESS);
-	return resp.uid();
+	return resp.gid();
 }
 
 int Sysdeps<SetEgid>::operator()(gid_t egid) {
@@ -347,7 +336,7 @@ int Sysdeps<SetEgid>::operator()(gid_t egid) {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::SetEgidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	if (resp.error() != managarm::posix::Errors::SUCCESS)
 		return resp.error() | toErrno;
@@ -356,16 +345,29 @@ int Sysdeps<SetEgid>::operator()(gid_t egid) {
 }
 
 int Sysdeps<SetResgid>::operator()(gid_t rgid, gid_t egid, gid_t sgid) {
-	// TODO: handle saved set-user-ID
-	(void)sgid;
+	SignalGuard sguard;
 
-	int real = sysdep<SetGid>(rgid);
-	if (real)
-		return real;
+	managarm::posix::SetResgidRequest<SysdepsAllocator> req(getSysdepsAllocator());
 
-	int effective = sysdep<SetEgid>(egid);
-	if (effective)
-		return effective;
+	req.set_rgid(rgid);
+	req.set_egid(egid);
+	req.set_sgid(sgid);
+
+	auto [offer, send_head, recv_resp] = exchangeMsgsSync(
+		getPosixLane(),
+		helix_ng::offer(
+			helix_ng::sendBragiHeadOnly(req, getSysdepsAllocator()), helix_ng::recvInline()
+		)
+	);
+
+	HEL_CHECK(offer.error());
+	HEL_CHECK(send_head.error());
+	HEL_CHECK(recv_resp.error());
+
+	managarm::posix::SetResgidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
+	if (resp.error() != managarm::posix::Errors::SUCCESS)
+		return resp.error() | toErrno;
 
 	return 0;
 }
@@ -386,7 +388,7 @@ uid_t Sysdeps<GetUid>::operator()() {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::GetUidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	__ensure(resp.error() == managarm::posix::Errors::SUCCESS);
 	return resp.uid();
@@ -410,7 +412,7 @@ int Sysdeps<SetUid>::operator()(uid_t uid) {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::SetUidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	if (resp.error() != managarm::posix::Errors::SUCCESS)
 		return resp.error() | toErrno;
@@ -434,7 +436,7 @@ uid_t Sysdeps<GetEuid>::operator()() {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::GetEuidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	__ensure(resp.error() == managarm::posix::Errors::SUCCESS);
 	return resp.uid();
@@ -458,7 +460,7 @@ int Sysdeps<SetEuid>::operator()(uid_t euid) {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::SetEuidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	if (resp.error() != managarm::posix::Errors::SUCCESS)
 		return resp.error() | toErrno;
@@ -467,40 +469,139 @@ int Sysdeps<SetEuid>::operator()(uid_t euid) {
 }
 
 int Sysdeps<SetResuid>::operator()(uid_t ruid, uid_t euid, uid_t suid) {
-	// TODO: handle saved set-user-ID
-	(void)suid;
+	SignalGuard sguard;
 
-	int real = sysdep<SetUid>(ruid);
-	if (real)
-		return real;
+	managarm::posix::SetResuidRequest<SysdepsAllocator> req(getSysdepsAllocator());
 
-	int effective = sysdep<SetEuid>(euid);
-	if (effective)
-		return effective;
+	req.set_ruid(ruid);
+	req.set_euid(euid);
+	req.set_suid(suid);
+
+	auto [offer, send_head, recv_resp] = exchangeMsgsSync(
+		getPosixLane(),
+		helix_ng::offer(
+			helix_ng::sendBragiHeadOnly(req, getSysdepsAllocator()), helix_ng::recvInline()
+		)
+	);
+
+	HEL_CHECK(offer.error());
+	HEL_CHECK(send_head.error());
+	HEL_CHECK(recv_resp.error());
+
+	managarm::posix::SetResuidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
+	if (resp.error() != managarm::posix::Errors::SUCCESS)
+		return resp.error() | toErrno;
 
 	return 0;
 }
 
 int Sysdeps<SetReuid>::operator()(uid_t ruid, uid_t euid) {
-	int real = sysdep<SetUid>(ruid);
-	if (real)
-		return real;
+	SignalGuard sguard;
 
-	int effective = sysdep<SetEuid>(euid);
-	if (effective)
-		return effective;
+	managarm::posix::SetReuidRequest<SysdepsAllocator> req(getSysdepsAllocator());
+
+	req.set_ruid(ruid);
+	req.set_euid(euid);
+
+	auto [offer, send_head, recv_resp] = exchangeMsgsSync(
+		getPosixLane(),
+		helix_ng::offer(
+			helix_ng::sendBragiHeadOnly(req, getSysdepsAllocator()), helix_ng::recvInline()
+		)
+	);
+
+	HEL_CHECK(offer.error());
+	HEL_CHECK(send_head.error());
+	HEL_CHECK(recv_resp.error());
+
+	managarm::posix::SetReuidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
+	if (resp.error() != managarm::posix::Errors::SUCCESS)
+		return resp.error() | toErrno;
 
 	return 0;
 }
 
 int Sysdeps<SetRegid>::operator()(gid_t rgid, gid_t egid) {
-	int real = sysdep<SetGid>(rgid);
-	if (real)
-		return real;
+	SignalGuard sguard;
 
-	int effective = sysdep<SetEgid>(egid);
-	if (effective)
-		return effective;
+	managarm::posix::SetRegidRequest<SysdepsAllocator> req(getSysdepsAllocator());
+
+	req.set_rgid(rgid);
+	req.set_egid(egid);
+
+	auto [offer, send_head, recv_resp] = exchangeMsgsSync(
+		getPosixLane(),
+		helix_ng::offer(
+			helix_ng::sendBragiHeadOnly(req, getSysdepsAllocator()), helix_ng::recvInline()
+		)
+	);
+
+	HEL_CHECK(offer.error());
+	HEL_CHECK(send_head.error());
+	HEL_CHECK(recv_resp.error());
+
+	managarm::posix::SetRegidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
+	if (resp.error() != managarm::posix::Errors::SUCCESS)
+		return resp.error() | toErrno;
+
+	return 0;
+}
+
+int Sysdeps<GetResuid>::operator()(uid_t *ruid, uid_t *euid, uid_t *suid) {
+	SignalGuard sguard;
+
+	managarm::posix::GetResuidRequest<SysdepsAllocator> req(getSysdepsAllocator());
+
+	auto [offer, send_head, recv_resp] = exchangeMsgsSync(
+		getPosixLane(),
+		helix_ng::offer(
+			helix_ng::sendBragiHeadOnly(req, getSysdepsAllocator()), helix_ng::recvInline()
+		)
+	);
+
+	HEL_CHECK(offer.error());
+	HEL_CHECK(send_head.error());
+	HEL_CHECK(recv_resp.error());
+
+	managarm::posix::GetResuidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
+	if (resp.error() != managarm::posix::Errors::SUCCESS)
+		return resp.error() | toErrno;
+
+	*ruid = resp.ruid();
+	*euid = resp.euid();
+	*suid = resp.suid();
+
+	return 0;
+}
+
+int Sysdeps<GetResgid>::operator()(gid_t *rgid, gid_t *egid, gid_t *sgid) {
+	SignalGuard sguard;
+
+	managarm::posix::GetResgidRequest<SysdepsAllocator> req(getSysdepsAllocator());
+
+	auto [offer, send_head, recv_resp] = exchangeMsgsSync(
+		getPosixLane(),
+		helix_ng::offer(
+			helix_ng::sendBragiHeadOnly(req, getSysdepsAllocator()), helix_ng::recvInline()
+		)
+	);
+
+	HEL_CHECK(offer.error());
+	HEL_CHECK(send_head.error());
+	HEL_CHECK(recv_resp.error());
+
+	managarm::posix::GetResgidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
+	if (resp.error() != managarm::posix::Errors::SUCCESS)
+		return resp.error() | toErrno;
+
+	*rgid = resp.rgid();
+	*egid = resp.egid();
+	*sgid = resp.sgid();
 
 	return 0;
 }
@@ -528,7 +629,7 @@ pid_t Sysdeps<GetPid>::operator()() {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::GetPidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	__ensure(resp.error() == managarm::posix::Errors::SUCCESS);
 	return resp.pid();
@@ -550,7 +651,7 @@ pid_t Sysdeps<GetPpid>::operator()() {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::GetPpidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	__ensure(resp.error() == managarm::posix::Errors::SUCCESS);
 	return resp.pid();
@@ -573,7 +674,7 @@ int Sysdeps<GetSid>::operator()(pid_t pid, pid_t *sid) {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::GetSidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	if (resp.error() != managarm::posix::Errors::SUCCESS) {
 		return resp.error() | toErrno;
@@ -600,7 +701,7 @@ int Sysdeps<GetPgid>::operator()(pid_t pid, pid_t *pgid) {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::GetPgidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	if (resp.error() != managarm::posix::Errors::SUCCESS) {
 		return resp.error() | toErrno;
@@ -629,7 +730,7 @@ int Sysdeps<SetPgid>::operator()(pid_t pid, pid_t pgid) {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::SetPgidResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	if (resp.error() != managarm::posix::Errors::SUCCESS)
 		return resp.error() | toErrno;
@@ -642,8 +743,7 @@ int Sysdeps<GetRusage>::operator()(int scope, struct rusage *usage) {
 
 	SignalGuard sguard;
 
-	managarm::posix::CntRequest<SysdepsAllocator> req(getSysdepsAllocator());
-	req.set_request_type(managarm::posix::CntReqType::GET_RESOURCE_USAGE);
+	managarm::posix::GetResourceUsageRequest<SysdepsAllocator> req(getSysdepsAllocator());
 	req.set_mode(scope);
 
 	auto [offer, send_head, recv_resp] = exchangeMsgsSync(
@@ -657,7 +757,7 @@ int Sysdeps<GetRusage>::operator()(int scope, struct rusage *usage) {
 	HEL_CHECK(send_head.error());
 	HEL_CHECK(recv_resp.error());
 
-	managarm::posix::SvrResponse<SysdepsAllocator> resp(getSysdepsAllocator());
+	managarm::posix::GetResourceUsageResponse<SysdepsAllocator> resp(getSysdepsAllocator());
 	resp.ParseFromArray(recv_resp.data(), recv_resp.length());
 	if (resp.error() != managarm::posix::Errors::SUCCESS)
 		return resp.error() | toErrno;
@@ -697,8 +797,8 @@ int Sysdeps<SetSchedparam>::operator()(void *tcb, int policy, const struct sched
 	return 0;
 }
 
-int Sysdeps<Clone>::operator()(void *tcb, pid_t *tid_out, void *stack) {
-	(void)tcb;
+int Sysdeps<Clone>::operator()(void *tp, pid_t *tid_out, void *stack) {
+	(void)tp;
 
 	HelWord posixErr = 0;
 	HelWord tid = 0;
@@ -724,16 +824,13 @@ int Sysdeps<Clone>::operator()(void *tcb, pid_t *tid_out, void *stack) {
 	return 0;
 }
 
-int Sysdeps<TcbSet>::operator()(void *pointer) {
+int Sysdeps<TpSet>::operator()(void *pointer) {
 #if defined(__x86_64__)
 	HEL_CHECK(helWriteFsBase(pointer));
 #elif defined(__aarch64__)
-	uintptr_t addr = reinterpret_cast<uintptr_t>(pointer);
-	addr += sizeof(Tcb) - 0x10;
-	asm volatile("msr tpidr_el0, %0" ::"r"(addr));
+	asm volatile("msr tpidr_el0, %0" ::"r"(pointer));
 #elif defined(__riscv) && __riscv_xlen == 64
-	uintptr_t tp = reinterpret_cast<uintptr_t>(pointer) + sizeof(Tcb);
-	asm volatile("mv tp, %0" : : "r"(tp) : "memory");
+	asm volatile("mv tp, %0" : : "r"(pointer) : "memory");
 #else
 #error Unknown architecture
 #endif

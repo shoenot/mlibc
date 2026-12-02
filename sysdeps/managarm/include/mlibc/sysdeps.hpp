@@ -28,6 +28,8 @@ struct ManagarmSysdepTags :
 	Pipe,
 	SetResuid,
 	SetResgid,
+	GetResuid,
+	GetResgid,
 	SetReuid,
 	SetRegid,
 	Sysinfo,
@@ -54,11 +56,14 @@ struct ManagarmSysdepTags :
 	Uname,
 	GetHostname,
 	Pwrite,
+	Preadv,
+	Pwritev,
 	Poll,
 	GetRusage,
 	Madvise,
 	GetAffinity,
 	Mount,
+	Swapon,
 	EpollCreate,
 	EpollCtl,
 	EpollPwait,
@@ -102,11 +107,13 @@ struct ManagarmSysdepTags :
 	Waitid,
 	Reboot,
 	Getifaddrs,
+	Freeifaddrs,
 	PidfdOpen,
 	PidfdGetpid,
 	PidfdSendSignal,
 	Ppoll,
 	Renameat,
+	Renameat2,
 	GetTid,
 	GetUid,
 	GetEuid,
@@ -138,8 +145,10 @@ struct ManagarmSysdepTags :
 	GetPgid,
 	GetGroups,
 	Dup,
+	Sync,
 	Fsync,
 	Fdatasync,
+	Syncfs,
 	GetEntropy,
 	Sigtimedwait,
 	NameToHandleAt,
@@ -173,7 +182,7 @@ struct ManagarmSysdepTags :
 	VmMap,
 	VmUnmap,
 	VmProtect,
-	TcbSet,
+	TpSet,
 #if MLIBC_BUILDING_RTLD
 	// Not supported: VmReadahead,
 #endif
@@ -211,5 +220,9 @@ struct ManagarmSysdepTags :
 
 template<typename Tag>
 using Sysdeps = SysdepOf<ManagarmSysdepTags, Tag>;
+
+struct SysdepTraits {
+	static constexpr bool usesRtNetlink = true;
+};
 
 } // namespace mlibc

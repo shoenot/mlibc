@@ -89,14 +89,14 @@ int sigwaitinfo(const sigset_t *__restrict set, siginfo_t *__restrict info) {
 }
 
 int sigwait(const sigset_t *__restrict set, int *__restrict sig) {
-	if (int e = sigwaitinfo(set, nullptr); e < 0) {
+	int signo;
+	if (int e = mlibc::sysdep_or_enosys<Sigtimedwait>(set, nullptr, nullptr, &signo); e)
 		return e;
-	} else {
-		if (sig)
-			*sig = e;
 
-		return 0;
-	}
+	if (sig)
+		*sig = signo;
+
+	return 0;
 }
 
 int sigpending(sigset_t *set) {
@@ -109,11 +109,6 @@ int sigpending(sigset_t *set) {
 }
 
 int sigaltstack(const stack_t *__restrict ss, stack_t *__restrict oss) {
-	if (ss && ss->ss_size < MINSIGSTKSZ && !(ss->ss_flags & SS_DISABLE)) {
-		errno = ENOMEM;
-		return -1;
-	}
-
 	if (int e = mlibc::sysdep_or_enosys<Sigaltstack>(ss, oss); e) {
 		errno = e;
 		return -1;
