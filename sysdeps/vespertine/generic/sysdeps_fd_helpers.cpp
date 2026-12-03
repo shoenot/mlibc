@@ -273,6 +273,7 @@ bool pipeline_read(int fd, void *buf, size_t count, ssize_t *bytes_read, int &er
     if (count && !buf) {
         error = EFAULT;
     } else if (count) {
+        bool retried_immediately = false;
         for (;;) {
             WaitItem waits[2]{};
             bool retry = false;
@@ -298,9 +299,14 @@ bool pipeline_read(int fd, void *buf, size_t count, ssize_t *bytes_read, int &er
                 waits[1].signal = cursor_readable | cursor_error;
                 retry = state == VESPERTINE_READER_RETRY;
             }
-
-            if (error != EAGAIN || nonblocking)
+            if (error != EAGAIN)
                 break;
+            if (nonblocking) {
+                if (!retry || retried_immediately)
+                    break;
+                retried_immediately = true;
+                continue;
+            }
             if (retry)
                 continue;
             error = wait_poll_handles(waits, 2, false, 0);

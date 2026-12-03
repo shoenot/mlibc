@@ -199,36 +199,6 @@ enum class ThreadOp {
   ThreadOp_GetID,
 };
 
-struct ChannelOp {
-  enum class Tag {
-    ChannelOp_PushSmall,
-    ChannelOp_PushLarge,
-    ChannelOp_Pull,
-  };
-
-  struct ChannelOp_PushSmall_Body {
-    uint8_t data[64];
-    uint8_t len;
-  };
-
-  struct ChannelOp_PushLarge_Body {
-    HandleID vmo_handle;
-    uintptr_t offset;
-    uintptr_t len;
-  };
-
-  struct ChannelOp_Pull_Body {
-    uintptr_t buffer_ptr;
-  };
-
-  Tag tag;
-  union {
-    ChannelOp_PushSmall_Body push_small;
-    ChannelOp_PushLarge_Body push_large;
-    ChannelOp_Pull_Body pull;
-  };
-};
-
 struct DirectoryOp {
   enum class Tag {
     DirectoryOp_Link,
@@ -794,7 +764,6 @@ struct Invocation {
   enum class Tag {
     Invocation_Ping,
     Invocation_Info,
-    Invocation_Channel,
     Invocation_Directory,
     Invocation_File,
     Invocation_Vmo,
@@ -815,10 +784,6 @@ struct Invocation {
 
   struct Invocation_Info_Body {
       InfoOp _0;
-  };
-
-  struct Invocation_Channel_Body {
-    ChannelOp _0;
   };
 
   struct Invocation_Directory_Body {
@@ -888,7 +853,6 @@ struct Invocation {
   Tag tag;
   union {
     Invocation_Info_Body info;
-    Invocation_Channel_Body channel;
     Invocation_Directory_Body directory;
     Invocation_File_Body file;
     Invocation_Vmo_Body vmo;
@@ -933,7 +897,6 @@ static_assert(sizeof(InfoOp) == 24);
 static_assert(offsetof(InfoOp, get_snapshot) == 8);
 static_assert(offsetof(InfoOp::InfoOp_GetSnapshot_Body, len) == 8);
 static_assert(offsetof(Invocation, info) == 8);
-static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Channel) == 2);
 
 struct Termios {
   uint32_t c_iflag;

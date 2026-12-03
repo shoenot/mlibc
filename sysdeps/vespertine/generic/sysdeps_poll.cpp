@@ -107,6 +107,7 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
             pin_poll_fd(fds[i].fd, pins.fds[i]);
     }
 
+    bool retried_immediately = false;
     for (;;) {
         WaitSet waits;
         size_t slots[STATIC_FD_BOOTSTRAP_CAP];
@@ -175,8 +176,14 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
                 ++*num_events;
         }
 
-        if (*num_events || timeout == 0)
+        if (*num_events)
             return 0;
+        if (timeout == 0) {
+            if (!retry || retried_immediately)
+                return 0;
+            retried_immediately = true;
+            continue;
+        }
         if (!waits.count && timeout < 0)
             return wait_forever_without_fds();
 
