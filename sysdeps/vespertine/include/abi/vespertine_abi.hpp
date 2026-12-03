@@ -415,6 +415,7 @@ struct ProcOp {
     ProcOp_SendSignal,
     ProcOp_ClaimNotifications,
     ProcOp_Exit,
+    ProcOp_GetMonotonicTime,
   };
 
   struct ProcOp_Terminate_Body {
@@ -572,6 +573,7 @@ struct MemPoolOp {
     MemPoolOp_CreateSubPool,
     MemPoolOp_RequestExpansion,
     MemPoolOp_CreateIoQueue,
+    MemPoolOp_CreateEvent,
   };
 
   struct MemPoolOp_AllocateVmo_Body {
@@ -626,6 +628,7 @@ struct SocketOp {
     SocketOp_Create,
     SocketOp_SetNB,
     SocketOp_SetReadPolicy,
+    SocketOp_TryRead,
   };
 
   struct SocketOp_Create_Body {
@@ -642,11 +645,17 @@ struct SocketOp {
     uintptr_t timeout_ds;
   };
 
+  struct SocketOp_TryRead_Body {
+    uintptr_t buffer_ptr;
+    uintptr_t len;
+  };
+
   Tag tag;
   union {
     SocketOp_Create_Body create;
     SocketOp_SetNB_Body set_nb;
     SocketOp_SetReadPolicy_Body set_read_policy;
+    SocketOp_TryRead_Body try_read;
   };
 };
 
@@ -691,6 +700,7 @@ struct WaitOp {
     WaitOp_One,
     WaitOp_Many,
     WaitOp_ManyTimed,
+    WaitOp_ManyUntil,
   };
 
   struct WaitOp_One_Body {
@@ -700,6 +710,12 @@ struct WaitOp {
   struct WaitOp_Many_Body {
     uintptr_t items_ptr;
     uintptr_t count;
+  };
+
+  struct WaitOp_ManyUntil_Body {
+    uintptr_t items_ptr;
+    uintptr_t count;
+    uintptr_t deadline_ns;
   };
 
   struct WaitOp_ManyTimed_Body {
@@ -713,6 +729,7 @@ struct WaitOp {
     WaitOp_One_Body one;
     WaitOp_Many_Body many;
     WaitOp_ManyTimed_Body many_timed;
+    WaitOp_ManyUntil_Body many_until;
   };
 };
 
@@ -793,6 +810,7 @@ struct Invocation {
     Invocation_Wait,
     Invocation_Notification,
     Invocation_IoQueue,
+    Invocation_SetEvent,
   };
 
   struct Invocation_Info_Body {
@@ -859,6 +877,10 @@ struct Invocation {
     NotificationOp _0;
   };
 
+  struct Invocation_SetEvent_Body {
+    Signal signals;
+  };
+
   struct Invocation_IoQueue_Body {
     IoQueueOp _0;
   };
@@ -882,6 +904,7 @@ struct Invocation {
     Invocation_Wait_Body wait;
     Invocation_Notification_Body notification;
     Invocation_IoQueue_Body io_queue;
+    Invocation_SetEvent_Body set_event;
   };
 };
 
@@ -948,3 +971,6 @@ struct TermCommand {
     TermCommand_SetTermios_Body set_termios;
   };
 };
+
+static_assert(offsetof(Invocation, set_event) == 8);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_SetEvent) == 18);

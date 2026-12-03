@@ -7,48 +7,84 @@ namespace {
 constexpr short read_events = POLLIN | POLLRDNORM;
 constexpr short write_events = POLLOUT | POLLWRNORM;
 
-// ProcManager installs at most two distinct inherited I/O handles. libc's
-// dup/dup2 keep the same native handle, so coalesce aliases in the wait set.
-constexpr size_t max_streams = 2;
-constexpr uint8_t no_stream = max_streams;
+struct WaitSet {
+    // Inherited input, inherited output, and the packet cursor event.
+    WaitItem items[3]{};
+    size_t count = 0;
+    bool invalid[3]{};
 
-SysError wait_streams(WaitItem *items, size_t count, int timeout) {
-    Invocation invocation{};
-    invocation.tag = Invocation::Tag::Invocation_Wait;
-    auto &wait = invocation.wait._0;
-
-    if (timeout < 0) {
-        wait.tag = WaitOp::Tag::WaitOp_Many;
-        wait.many = {reinterpret_cast<uintptr_t>(items), count};
-    } else {
-        wait.tag = WaitOp::Tag::WaitOp_ManyTimed;
-        wait.many_timed = {
-            reinterpret_cast<uintptr_t>(items), count,
-            static_cast<uintptr_t>(timeout) * 1000000,
-        };
+    int snapshot() {
+        int error = mlibc::wait_poll_handles(items, count, true, 0);
+        if (error != EBADF)
+            return error;
+        // A launch can supply a standard descriptor whose native handle is absent.
+        for (size_t i = 0; i < count; ++i) {
+            error = mlibc::wait_poll_handles(&items[i], 1, true, 0);
+            if (error == EBADF)
+                invalid[i] = true;
+            else if (error)
+                return error;
+        }
+        return 0;
     }
 
-    return sys_invoke(g_self_handle, &invocation).error;
+    size_t add(HandleID handle, uint32_t signals) {
+        size_t slot = 0;
+        while (slot < count && items[slot].handle != handle)
+            ++slot;
+        if (slot == count) {
+            __ensure(count < sizeof(items) / sizeof(items[0]));
+            items[count++].handle = handle;
+        }
+        items[slot].signal.bits |= signals;
+        return slot;
+    }
+};
+
+struct PollPins {
+    mlibc::PollFdState fds[STATIC_FD_BOOTSTRAP_CAP]{};
+    size_t count;
+
+    ~PollPins() {
+        for (size_t i = 0; i < count; ++i)
+            mlibc::unpin_poll_fd(fds[i]);
+    }
+};
+
+int monotonic_ns(size_t &now) {
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_Proc;
+    inv.proc._0.tag = ProcOp::Tag::ProcOp_GetMonotonicTime;
+    auto result = sys_invoke(g_self_handle, &inv);
+    now = result.value;
+    return map_error(result.error);
 }
 
-int wait_empty(int timeout) {
-    if (!timeout)
-        return 0;
-    if (timeout > 0)
-        return map_error(wait_streams(nullptr, 0, timeout));
-
-    // No producer can change the private futex word.
+int wait_forever_without_fds() {
     uint32_t idle = 0;
     for (;;) {
-        const auto error = sys_futex_wait(reinterpret_cast<uintptr_t>(&idle), 0).error;
-        if (error != SysError::Success && error != SysError::WouldBlock)
-            return map_error(error);
+        auto result = sys_futex_wait(reinterpret_cast<uintptr_t>(&idle), 0);
+        if (result.error != SysError::Success && result.error != SysError::WouldBlock)
+            return map_error(result.error);
     }
 }
 
 } // namespace
 
 namespace mlibc {
+
+int wait_poll_handles(WaitItem *items, size_t count, bool timed, size_t deadline_ns) {
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_Wait;
+    if (timed) {
+        inv.wait._0.tag = WaitOp::Tag::WaitOp_ManyUntil;
+        inv.wait._0.many_until = {reinterpret_cast<uintptr_t>(items), count, deadline_ns};
+    } else {
+        inv.wait._0.tag = WaitOp::Tag::WaitOp_Many;
+        inv.wait._0.many = {reinterpret_cast<uintptr_t>(items), count};
+    }
+    return map_error(sys_invoke(g_self_handle, &inv).error);
+}
 
 int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int *num_events) {
     ensure_handles();
@@ -58,93 +94,105 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
         return EFAULT;
 
     *num_events = 0;
-    WaitItem streams[max_streams]{};
-    size_t stream_count = 0;
-    uint8_t slots[STATIC_FD_BOOTSTRAP_CAP];
+    size_t deadline = 0;
+    if (timeout > 0) {
+        if (int error = monotonic_ns(deadline))
+            return error;
+        deadline += static_cast<size_t>(timeout) * 1000000;
+    }
 
+    PollPins pins{{}, count};
     for (size_t i = 0; i < count; ++i) {
-        auto &fd = fds[i];
-        fd.revents = 0;
-        slots[i] = no_stream;
-        if (fd.fd < 0)
-            continue;
+        if (fds[i].fd >= 0)
+            pin_poll_fd(fds[i].fd, pins.fds[i]);
+    }
 
-        HandleID handle = 0;
-        if (static_cast<size_t>(fd.fd) < g_fd_table.capacity)
-            handle = g_fd_table.entries[fd.fd];
+    for (;;) {
+        WaitSet waits;
+        size_t slots[STATIC_FD_BOOTSTRAP_CAP];
+        constexpr size_t no_slot = 3;
+        OpenDescription *probed = nullptr;
+        HandleID wake = 0;
+        short projected = 0;
+        bool retry = false;
 
-        if (!handle) {
-            fd.revents = POLLNVAL;
-        } else {
-            const bool input = g_init_pkg && handle == g_init_pkg->source_handle;
-            const bool output = g_init_pkg && handle == g_init_pkg->sink_handle;
-            if (input || output) {
-                size_t slot = 0;
-                while (slot < stream_count && streams[slot].handle != handle)
-                    ++slot;
+        for (size_t i = 0; i < count; ++i) {
+            auto &fd = fds[i];
+            const auto &pin = pins.fds[i];
+            fd.revents = 0;
+            slots[i] = no_slot;
 
-                if (slot == stream_count) {
-                    streams[slot].handle = handle;
-                    streams[slot].signal = Signal::PEER_CLOSED;
-                    ++stream_count;
-                }
-                slots[i] = slot;
-
-                if (input && (fd.events & read_events))
-                    streams[slot].signal.bits |= Signal::READABLE;
-                if (output && (fd.events & write_events))
-                    streams[slot].signal.bits |= Signal::WRITABLE;
-            } else {
-                // Filesystem opens are ready for normal I/O.
-                fd.revents = fd.events & (read_events | write_events);
+            if (fd.fd < 0)
+                continue;
+            if (!pin.handle) {
+                fd.revents = POLLNVAL;
+                continue;
             }
+            if (!pin.description) {
+                fd.revents = fd.events & (read_events | write_events);
+                continue;
+            }
+
+            uint32_t signals = Signal::PEER_CLOSED;
+            if (pin.input) {
+                if (probed != pin.description) {
+                    if (int error = probe_poll_input(pin.description, wake, projected, retry))
+                        return error;
+                    probed = pin.description;
+                }
+                fd.revents |= projected & (POLLERR | (fd.events & read_events));
+                uint32_t cursor_mask = cursor_error;
+                if (fd.events & read_events)
+                    cursor_mask |= cursor_readable;
+                if (!projected)
+                    signals |= Signal::READABLE;
+                else if (!(fd.events & read_events))
+                    cursor_mask |= cursor_empty;
+                waits.add(wake, cursor_mask);
+            }
+            if (pin.output && (fd.events & write_events))
+                signals |= Signal::WRITABLE;
+            slots[i] = waits.add(pin.handle, signals);
         }
 
-        if (fd.revents)
-            ++*num_events;
-    }
-
-    if (!stream_count)
-        return *num_events ? 0 : wait_empty(timeout);
-
-    auto error = wait_streams(streams, stream_count, *num_events ? 0 : timeout);
-    bool invalid[max_streams]{};
-    if (error == SysError::InvalidHandle) {
-        // A standard handle in the init package may be absent from the process.
-        for (size_t slot = 0; slot < stream_count; ++slot) {
-            error = wait_streams(&streams[slot], 1, 0);
-            if (error == SysError::InvalidHandle)
-                invalid[slot] = true;
-            else if (error != SysError::Success)
-                return map_error(error);
+        if (waits.count) {
+            if (int error = waits.snapshot())
+                return error;
         }
-    } else if (error != SysError::Success) {
-        return map_error(error);
-    }
 
-    for (size_t i = 0; i < count; ++i) {
-        const auto slot = slots[i];
-        if (slot == no_stream)
+        for (size_t i = 0; i < count; ++i) {
+            auto &fd = fds[i];
+            if (slots[i] != no_slot && waits.invalid[slots[i]]) {
+                fd.revents = POLLNVAL;
+            } else if (slots[i] != no_slot) {
+                const auto pending = waits.items[slots[i]].pending.bits;
+                if (pins.fds[i].output && (pending & Signal::WRITABLE))
+                    fd.revents |= fd.events & write_events;
+                if (pending & Signal::PEER_CLOSED)
+                    fd.revents |= POLLHUP;
+            }
+            if (fd.revents)
+                ++*num_events;
+        }
+
+        if (*num_events || timeout == 0)
+            return 0;
+        if (!waits.count && timeout < 0)
+            return wait_forever_without_fds();
+
+
+        if (timeout > 0) {
+            size_t now;
+            if (int error = monotonic_ns(now))
+                return error;
+            if (now >= deadline)
+                return 0;
+        }
+        if (retry)
             continue;
-
-        auto &fd = fds[i];
-        if (invalid[slot]) {
-            fd.revents = POLLNVAL;
-        } else {
-            const auto pending = streams[slot].pending.bits;
-            const auto handle = streams[slot].handle;
-            if ((pending & Signal::READABLE) && handle == g_init_pkg->source_handle)
-                fd.revents |= fd.events & read_events;
-            if ((pending & Signal::WRITABLE) && handle == g_init_pkg->sink_handle)
-                fd.revents |= fd.events & write_events;
-            if (pending & Signal::PEER_CLOSED)
-                fd.revents |= POLLHUP;
-        }
-        if (fd.revents)
-            ++*num_events;
+        if (int error = wait_poll_handles(waits.items, waits.count, timeout > 0, deadline))
+            return error;
     }
-
-    return 0;
 }
 
 } // namespace mlibc

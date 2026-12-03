@@ -24,6 +24,9 @@ struct Signal {
     static const uint32_t WRITABLE    = 1 << 1;
     static const uint32_t PEER_CLOSED = 1 << 2;
     static const uint32_t TERMINATED  = 1 << 3;
+    static const uint32_t USER_0      = 1 << 4;
+    static const uint32_t USER_1      = 1 << 5;
+    static const uint32_t USER_2      = 1 << 6;
 
     constexpr Signal operator|(const Signal& other) const { return Signal(bits | other.bits); }
     constexpr Signal operator&(const Signal& other) const { return Signal(bits & other.bits); }

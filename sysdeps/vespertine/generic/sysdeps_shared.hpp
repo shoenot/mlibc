@@ -56,6 +56,24 @@ char *find_last_char(char *string, char character);
 
 
 #ifndef MLIBC_BUILDING_RTLD
+// Private signals of the packet cursor event. An error-only poll that found
+// buffered bytes watches cursor_empty so it can resume probing as they drain.
+constexpr uint32_t cursor_readable = Signal::USER_0;
+constexpr uint32_t cursor_error = Signal::USER_1;
+constexpr uint32_t cursor_empty = Signal::USER_2;
+
+struct OpenDescription;
+struct PollFdState {
+    OpenDescription *description;
+    HandleID handle;
+    bool input;
+    bool output;
+};
+void pin_poll_fd(int fd, PollFdState &state);
+void unpin_poll_fd(const PollFdState &state);
+int probe_poll_input(OpenDescription *description, HandleID &wake, short &events, bool &retry);
+int wait_poll_handles(WaitItem *items, size_t count, bool timed, size_t deadline_ns);
+
 void mark_pipeline_input(int fd);
 void mark_pipeline_output(int fd);
 

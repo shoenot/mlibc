@@ -1,6 +1,7 @@
 #include "sysdeps_shared.hpp"
 #ifndef MLIBC_BUILDING_RTLD
 #include <mlibc/lock.hpp>
+#include <poll.h>
 #include "vespertine/pipeline.h"
 #endif
 
@@ -17,6 +18,8 @@ struct OpenDescription {
     bool packet_output = false;
     bool write_failed = false;
     vespertine_byte_reader_t *reader = nullptr;
+    HandleID cursor_event = 0;
+    uint32_t cursor_signals = 0;
 #endif
 };
 
@@ -135,6 +138,8 @@ static int release_description(OpenDescription *description) {
 #ifndef MLIBC_BUILDING_RTLD
         vespertine_byte_reader_destroy(description->reader);
         description->reader = nullptr;
+        if (description->cursor_event)
+            ::sys_close(description->cursor_event);
 #endif
     }
 
@@ -145,7 +150,7 @@ static int release_description(OpenDescription *description) {
 #ifndef MLIBC_BUILDING_RTLD
 
 // a null result with error == 0 means an ordinary descriptor
-static OpenDescription *pin_pipeline(int fd, bool writing, int &error) {
+static OpenDescription *pin_pipeline(int fd, bool writing, int &error, bool *nonblocking = nullptr) {
     ScopedLock guard{fd_table_lock};
     error = 0;
 
@@ -163,6 +168,8 @@ static OpenDescription *pin_pipeline(int fd, bool writing, int &error) {
         return nullptr;
     }
 
+    if (nonblocking)
+        *nonblocking = description->status_flags & O_NONBLOCK;
     ++description->refs;
     return description;
 }
@@ -174,9 +181,91 @@ static void unpin_pipeline(OpenDescription *description, int &error) {
         error = close_error;
 }
 
-bool pipeline_read(int fd, void *buf, size_t count,
-                   ssize_t *bytes_read, int &error) {
-    auto *description = pin_pipeline(fd, false, error);
+void pin_poll_fd(int fd, PollFdState &state) {
+    ScopedLock guard{fd_table_lock};
+    state = {};
+    if (!valid_slot(fd) || !fd_descriptions[fd])
+        return;
+
+    auto *description = fd_descriptions[fd];
+    state.handle = description->handle;
+    state.input = description->packet_input;
+    state.output = description->packet_output;
+    if (state.input || state.output) {
+        ++description->refs;
+        state.description = description;
+    }
+}
+
+void unpin_poll_fd(const PollFdState &state) {
+    if (state.description) {
+        int error = 0;
+        unpin_pipeline(state.description, error);
+    }
+}
+
+// Called under the input lock, before another alias can observe the cursor.
+static int publish_cursor_state(OpenDescription &description, vespertine_reader_state_t state) {
+    uint32_t signals = cursor_empty;
+    if (state == VESPERTINE_READER_READABLE)
+        signals = cursor_readable;
+    else if (state == VESPERTINE_READER_ERROR)
+        signals = cursor_error;
+    if (description.cursor_signals == signals)
+        return 0;
+
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_SetEvent;
+    inv.set_event.signals = signals;
+    auto result = sys_invoke(description.cursor_event, &inv);
+    if (result.error == SysError::Success)
+        description.cursor_signals = signals;
+    return map_error(result.error);
+}
+
+static int ensure_packet_input(OpenDescription &description) {
+    if (!description.reader) {
+        auto status = vespertine_byte_reader_create(description.handle, &description.reader);
+        if (status != VESPERTINE_OK)
+            return map_error(static_cast<SysError>(status));
+    }
+    if (!description.cursor_event) {
+        Invocation inv{};
+        inv.tag = Invocation::Tag::Invocation_MemPool;
+        inv.mem_pool._0.tag = MemPoolOp::Tag::MemPoolOp_CreateEvent;
+        auto result = sys_invoke(g_mem_pool, &inv);
+        if (result.error != SysError::Success)
+            return map_error(result.error);
+        description.cursor_event = result.value;
+    }
+    return 0;
+}
+
+int probe_poll_input(OpenDescription *description, HandleID &wake, short &events, bool &retry) {
+    ScopedLock guard{input_locks[description - descriptions]};
+    if (int error = ensure_packet_input(*description))
+        return error;
+
+    size_t received = 0;
+    vespertine_reader_state_t state{};
+    auto status = vespertine_byte_reader_try(description->reader, nullptr, 0, &received, &state);
+    if (int error = publish_cursor_state(*description, state))
+        return error;
+
+    wake = description->cursor_event;
+    retry = state == VESPERTINE_READER_RETRY;
+    if (status == VESPERTINE_OK)
+        events = POLLIN | POLLRDNORM;
+    else if (status == static_cast<vespertine_status_t>(SysError::WouldBlock))
+        events = 0;
+    else
+        events = POLLERR;
+    return 0;
+}
+
+bool pipeline_read(int fd, void *buf, size_t count, ssize_t *bytes_read, int &error) {
+    bool nonblocking = false;
+    auto *description = pin_pipeline(fd, false, error, &nonblocking);
     if (!description)
         return error != 0;
 
@@ -184,24 +273,40 @@ bool pipeline_read(int fd, void *buf, size_t count,
     if (count && !buf) {
         error = EFAULT;
     } else if (count) {
-        ScopedLock guard{input_locks[description - descriptions]};
-        vespertine_status_t status = VESPERTINE_OK;
+        for (;;) {
+            WaitItem waits[2]{};
+            bool retry = false;
+            {
+                ScopedLock guard{input_locks[description - descriptions]};
+                error = ensure_packet_input(*description);
+                if (error)
+                    break;
 
-        if (!description->reader) {
-            status = vespertine_byte_reader_create(
-                description->handle, &description->reader);
-        }
-
-        if (status == VESPERTINE_OK) {
-            size_t received = 0;
-            status = vespertine_byte_reader_read(
-                description->reader, static_cast<uint8_t *>(buf),
-                count, &received);
-            if (status == VESPERTINE_OK)
+                size_t received = 0;
+                vespertine_reader_state_t state{};
+                auto status = vespertine_byte_reader_try(description->reader,
+                        static_cast<uint8_t *>(buf), count, &received, &state);
+                error = map_error(static_cast<SysError>(status));
+                int wake_error = publish_cursor_state(*description, state);
+                if (!received && (!error || error == EAGAIN) && wake_error)
+                    error = wake_error;
                 *bytes_read = static_cast<ssize_t>(received);
-        }
 
-        error = map_error(static_cast<SysError>(status));
+                waits[0].handle = description->handle;
+                waits[0].signal = Signal::READABLE | Signal::PEER_CLOSED;
+                waits[1].handle = description->cursor_event;
+                waits[1].signal = cursor_readable | cursor_error;
+                retry = state == VESPERTINE_READER_RETRY;
+            }
+
+            if (error != EAGAIN || nonblocking)
+                break;
+            if (retry)
+                continue;
+            error = wait_poll_handles(waits, 2, false, 0);
+            if (error)
+                break;
+        }
     }
 
     unpin_pipeline(description, error);
@@ -323,6 +428,9 @@ int duplicate_fd_from(int oldfd, int minimum, int flags, int *newfd) {
 
 int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result) {
     ensure_handles();
+#ifndef MLIBC_BUILDING_RTLD
+    ScopedLock guard{fd_table_lock};
+#endif
     if (!valid_slot(fd) || !fd_descriptions[fd])
         return EBADF;
 
@@ -350,6 +458,13 @@ int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result) {
             const int nonblocking = requested & O_NONBLOCK;
             if (nonblocking == (description.status_flags & O_NONBLOCK))
                 return 0;
+
+#ifndef MLIBC_BUILDING_RTLD
+            if (description.packet_input && !description.packet_output) {
+                description.status_flags = (description.status_flags & O_ACCMODE) | nonblocking;
+                return 0;
+            }
+#endif
 
             // This backend treats nonblocking as a status flag on regular files.
             // Inherited stream handles carry no authority to change their mode.
