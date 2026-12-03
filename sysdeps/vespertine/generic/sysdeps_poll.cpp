@@ -170,7 +170,7 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
                 if (pins.fds[i].output && (pending & Signal::WRITABLE))
                     fd.revents |= fd.events & write_events;
                 if (pending & Signal::PEER_CLOSED)
-                    fd.revents |= POLLHUP;
+                    fd.revents |= pins.fds[i].output ? POLLERR : POLLHUP;
             }
             if (fd.revents)
                 ++*num_events;

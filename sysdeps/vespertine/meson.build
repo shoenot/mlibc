@@ -13,12 +13,9 @@ rtld_sources += files(
     'generic/sysdeps_fs.cpp',
     'generic/sysdeps_fd_helpers.cpp',
     'generic/sysdeps_time.cpp',
-    'generic/sysdeps_terminal.cpp',
     'generic/sysdeps_process.cpp',
     'generic/sysdeps_signal.cpp',
-    'generic/sysdeps_complex_stubs.cpp',
     'generic/syscall.cpp',
-    'generic/helpers.cpp'
 )
 rtld_include_dirs += inc
 
@@ -37,8 +34,6 @@ libc_sources += files(
     'generic/sysdeps_process.cpp',
     'generic/sysdeps_system.cpp',
     'generic/sysdeps_signal.cpp',
-    'generic/sysdeps_complex_stubs.cpp',
-    'generic/helpers.cpp',
     'generic/bsd_compat.cpp'
 )
 libc_include_dirs += inc

@@ -12,8 +12,6 @@ using UserID = uint32_t;
 
 constexpr static const uintptr_t AT_VESPERTINE_INITPKG = 0x6fff0001;
 
-constexpr static const uintptr_t VESPER_MAGIC = 0xc001ca75; // cool cats
-
 constexpr static const uintptr_t TAG_ARG_FILE_0 = 4096;
 
 constexpr static const uintptr_t TAG_ARG_FILE_1 = 4097;
@@ -46,7 +44,9 @@ constexpr static const CapabilityID CAP_VREG_CONNECT = 8449;
 
 constexpr static const CapabilityID CAP_AUTH_CONNECT = 8450;
 
-constexpr static const CapabilityID CAP_APP_TERMCTRL = 12288;
+constexpr static const CapabilityID CAP_APP_TERM_REQUEST = 0x3000;
+
+constexpr static const CapabilityID CAP_APP_TERM_REPLY = 0x3001;
 
 constexpr static const UserID SYSTEM_USER = 0;
 
@@ -79,35 +79,6 @@ static_assert(offsetof(ProcessInitPackage, capabilities_len) == 56);
 static_assert(offsetof(ProcessInitPackage, argc) == 64);
 static_assert(sizeof(ProcessInitPackage) == 88);
 
-struct alignas(8) PacketHeader {
-    uint32_t magic;
-    uint16_t version;
-    uint16_t packet_flags;
-    uint32_t packet_type;
-    uint32_t payload_len;
-    uint32_t reserved;
-    uint32_t _pad;
-};
-
-enum class PacketType : uint32_t {
-    Error = 0,
-    DirEntry = 1,
-    ProcessInfo = 2,
-    MemoryInfo = 3,
-    HandleInfo = 4,
-    SystemLog = 5,
-    Termios = 201,
-    TermSize = 202,
-    TermCommand = 203,
-    TermCursorPos = 204,
-    Value = 1000,
-    RecordSchema = 1001,
-    RecordPresentation = 1002,
-    StreamEnd = 1003,
-    ShellError = 1004,
-    StreamIntent = 1005,
-};
-
 enum class SysError : size_t {
     Success = 0,
     InvalidPointer = 1,
@@ -126,6 +97,7 @@ enum class SysError : size_t {
     NotFound = 31,
     Io = 32,
     NoSpace = 33,
+    BrokenPipe = 34,
     UnknownSyscall = 41,
     ThreadSpawnFail = 50,
 };
@@ -596,23 +568,9 @@ struct ClockOp {
 struct SocketOp {
   enum class Tag {
     SocketOp_Create,
-    SocketOp_SetNB,
-    SocketOp_SetReadPolicy,
     SocketOp_TryRead,
-  };
-
-  struct SocketOp_Create_Body {
-    HandleID sourceproc;
-    HandleID sinkproc;
-  };
-
-  struct SocketOp_SetNB_Body {
-    bool nb;
-  };
-
-  struct SocketOp_SetReadPolicy_Body {
-    uintptr_t min;
-    uintptr_t timeout_ds;
+    SocketOp_CreatePacketPipe,
+    SocketOp_PublishPacket,
   };
 
   struct SocketOp_TryRead_Body {
@@ -620,12 +578,19 @@ struct SocketOp {
     uintptr_t len;
   };
 
+  struct SocketOp_PublishPacket_Body {
+    uint16_t kind;
+    uint16_t flags;
+    uintptr_t display_ptr;
+    uintptr_t display_len;
+    uintptr_t payload_ptr;
+    uintptr_t payload_len;
+  };
+
   Tag tag;
   union {
-    SocketOp_Create_Body create;
-    SocketOp_SetNB_Body set_nb;
-    SocketOp_SetReadPolicy_Body set_read_policy;
     SocketOp_TryRead_Body try_read;
+    SocketOp_PublishPacket_Body publish_packet;
   };
 };
 
@@ -916,24 +881,5 @@ struct WinSize {
   unsigned short ws_ypixel;
 };
 
-struct TermCommand {
-  enum class Tag {
-    TermCommand_SetTermios,
-    TermCommand_GetTermios,
-    TermCommand_GetWindowSize,
-    TermCommand_GetCursorPosition,
-    TermCommand_Clear,
-  };
-
-  struct TermCommand_SetTermios_Body {
-    Termios _0;
-  };
-
-  Tag tag;
-  union {
-    TermCommand_SetTermios_Body set_termios;
-  };
-};
-
 static_assert(offsetof(Invocation, set_event) == 8);
-static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_SetEvent) == 18);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_SetEvent) == 17);

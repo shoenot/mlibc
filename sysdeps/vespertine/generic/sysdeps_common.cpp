@@ -35,6 +35,7 @@ int map_error(SysError err) {
         case SysError::UnknownSyscall: return ENOSYS;
         case SysError::ThreadSpawnFail: return EAGAIN;
         case SysError::BufferFull: return ENOBUFS;
+        case SysError::BrokenPipe: return EPIPE;
         default: return EIO;
     }
 }
