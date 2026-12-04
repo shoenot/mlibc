@@ -45,7 +45,7 @@ int duplicate_fd_to(int oldfd, int newfd, int flags);
 int duplicate_fd_from(int oldfd, int minimum, int flags, int *newfd);
 int resolve_path(const char *path, AccessRights rights, HandleID *handle);
 int resolve_path_from(const char *path, HandleID start, AccessRights rights, HandleID *handle);
-int resolve_parent(const char *path, AccessRights rights, HandleID *parent, const char **name, char *storage, size_t storage_size);
+int resolve_parent(const char *path, HandleID start, AccessRights rights, HandleID *parent, const char **name, char *storage, size_t storage_size);
 HandleID find_capability(CapabilityID capability);
 int request_service(const char *path, CapabilityID capability, AccessRights rights, HandleID *out);
 int create_socket_pair(HandleID *read_end, HandleID *write_end);

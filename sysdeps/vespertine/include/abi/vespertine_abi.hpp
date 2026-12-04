@@ -8,7 +8,7 @@
 #include <new>
 
 using HandleID = uintptr_t;
-using UserID = uint32_t;
+using UserID = uint16_t;
 
 constexpr static const uintptr_t AT_VESPERTINE_INITPKG = 0x6fff0001;
 
@@ -98,6 +98,10 @@ enum class SysError : size_t {
     Io = 32,
     NoSpace = 33,
     BrokenPipe = 34,
+    IsDirectory = 35,
+    DirectoryNotEmpty = 36,
+    NotDirectory = 37,
+    CrossDeviceLink = 38,
     UnknownSyscall = 41,
     ThreadSpawnFail = 50,
 };
@@ -116,7 +120,7 @@ enum class ObjectType : uint32_t {
 struct FileStat {
     uint32_t object_type;
     uint32_t mode;
-    uint32_t user;
+    UserID user;
     uint32_t _group;
     uint64_t inode;
     uint64_t device;
@@ -180,6 +184,8 @@ struct DirectoryOp {
     DirectoryOp_CreateFile,
     DirectoryOp_CreateDir,
     DirectoryOp_Resolve,
+    DirectoryOp_RemoveDir,
+    DirectoryOp_Rename,
   };
 
   struct DirectoryOp_Link_Body {
@@ -221,6 +227,19 @@ struct DirectoryOp {
     AccessRights rights;
   };
 
+  struct DirectoryOp_RemoveDir_Body {
+    uintptr_t name;
+    uintptr_t name_len;
+  };
+
+  struct DirectoryOp_Rename_Body {
+    uintptr_t name;
+    uintptr_t name_len;
+    HandleID destination_parent;
+    uintptr_t destination_name;
+    uintptr_t destination_name_len;
+  };
+
   Tag tag;
   union {
     DirectoryOp_Link_Body link;
@@ -230,6 +249,8 @@ struct DirectoryOp {
     DirectoryOp_CreateFile_Body create_file;
     DirectoryOp_CreateDir_Body create_dir;
     DirectoryOp_Resolve_Body resolve;
+    DirectoryOp_RemoveDir_Body remove_dir;
+    DirectoryOp_Rename_Body rename;
   };
 };
 
@@ -245,6 +266,8 @@ struct FileOp {
     FileOp_Sync,
     FileOp_SubmitReadAt,
     FileOp_SubmitWriteAt,
+    FileOp_ChangePermissions,
+    FileOp_ChangeOwner,
   };
 
   struct FileOp_Read_Body {
@@ -265,7 +288,7 @@ struct FileOp {
 
   struct FileOp_Seek_Body {
     int64_t offset;
-    uint32_t whence;
+    uint8_t whence;
   };
 
   struct FileOp_Truncate_Body {
@@ -295,6 +318,14 @@ struct FileOp {
     uintptr_t cookie;
   };
 
+  struct FileOp_ChangePermissions_Body {
+    uint16_t new_;
+  };
+
+  struct FileOp_ChangeOwner_Body {
+    UserID new_;
+  };
+
   Tag tag;
   union {
     FileOp_Read_Body read;
@@ -305,6 +336,8 @@ struct FileOp {
     FileOp_GetPrivateVmo_Body get_private_vmo;
     FileOp_SubmitReadAt_Body submit_read_at;
     FileOp_SubmitWriteAt_Body submit_write_at;
+    FileOp_ChangePermissions_Body change_permissions;
+    FileOp_ChangeOwner_Body change_owner;
   };
 };
 

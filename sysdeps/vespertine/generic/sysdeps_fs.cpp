@@ -3,8 +3,43 @@
 #include <frg/vector.hpp>
 #include <mlibc/allocator.hpp>
 #include <unistd.h>
+#include <stdint.h>
 
 namespace mlibc {
+
+static int fd_handle(int fd, HandleID *handle) {
+    if (fd < 0 || static_cast<size_t>(fd) >= g_fd_table.capacity || !g_fd_table.entries[fd])
+        return EBADF;
+    *handle = g_fd_table.entries[fd];
+    return 0;
+}
+
+static int path_start(int dirfd, const char *path, HandleID *start) {
+    if (!path)
+        return EFAULT;
+    if (!*path)
+        return ENOENT;
+    if (*path == '/' || dirfd == AT_FDCWD) {
+        *start = g_cwd_handle;
+        return 0;
+    }
+
+    int error = fd_handle(dirfd, start);
+    if (error)
+        return error;
+    struct stat st{};
+    error = stat_handle(*start, &st);
+    if (error)
+        return error;
+    return S_ISDIR(st.st_mode) ? 0 : ENOTDIR;
+}
+
+static int resolve_open_file(const char *path, AccessRights rights, HandleID *handle) {
+    int error = resolve_path(path, rights | AccessRights::MUTATE, handle);
+    if (error == EACCES)
+        return resolve_path(path, rights, handle);
+    return error;
+}
 
 int Sysdeps<Write>::operator()(int fd, const void *buf, size_t count, ssize_t *bytes_written) {
 #ifndef MLIBC_BUILDING_RTLD
@@ -347,9 +382,12 @@ int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *new_offse
     HandleID handle = g_fd_table.entries[fd];
     if (handle == 0) return EBADF;
 
-    FileOp::FileOp_Seek_Body seek_body;
+    if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
+        return EINVAL;
+
+    FileOp::FileOp_Seek_Body seek_body{};
     seek_body.offset = offset;
-    seek_body.whence = whence;
+    seek_body.whence = static_cast<uint8_t>(whence);
 
     FileOp file_op;
     file_op.tag = FileOp::Tag::FileOp_Seek;
@@ -470,11 +508,13 @@ int Sysdeps<Open>::operator()(
     int resolve_error;
     if (!(flags & O_DIRECTORY) && (flags & O_ACCMODE) == O_RDONLY) {
         // Preserve execute authority for private mappings of executable files.
-        resolve_error = resolve_path(local_path, requested_rights | AccessRights::EXECUTE, &file_handle);
+        resolve_error = resolve_open_file(local_path, requested_rights | AccessRights::EXECUTE, &file_handle);
         if (resolve_error == EACCES)
-            resolve_error = resolve_path(local_path, requested_rights, &file_handle);
+            resolve_error = resolve_open_file(local_path, requested_rights, &file_handle);
     } else {
-        resolve_error = resolve_path(local_path, requested_rights, &file_handle);
+        resolve_error = flags & O_DIRECTORY
+            ? resolve_path(local_path, requested_rights, &file_handle)
+            : resolve_open_file(local_path, requested_rights, &file_handle);
     }
     
     if (!resolve_error) {
@@ -492,7 +532,11 @@ int Sysdeps<Open>::operator()(
     
         const char *filename;
         HandleID parent_handle;
-        int e = resolve_parent(path, AccessRights::CREATE, &parent_handle, &filename, local_path, sizeof(local_path));
+        int e = resolve_parent(path, g_cwd_handle, AccessRights::CREATE | AccessRights::MUTATE,
+                &parent_handle, &filename, local_path, sizeof(local_path));
+        if (e == EACCES)
+            e = resolve_parent(path, g_cwd_handle, AccessRights::CREATE,
+                    &parent_handle, &filename, local_path, sizeof(local_path));
         if (e)
             return e;
     
@@ -557,13 +601,23 @@ int Sysdeps<Open>::operator()(
 }
 
 int Sysdeps<Mkdir>::operator()(const char *path, mode_t mode) {
+    return sysdep<Mkdirat>(AT_FDCWD, path, mode);
+}
+
+int Sysdeps<Mkdirat>::operator()(int dirfd, const char *path, mode_t mode) {
+    // The kernel supplies the directory creation mode.
     (void)mode;
     ensure_handles();
+
+    HandleID start;
+    int error = path_start(dirfd, path, &start);
+    if (error)
+        return error;
 
     char storage[4096];
     const char *name;
     HandleID parent;
-    int e = resolve_parent(path, AccessRights::CREATE, &parent, &name, storage, sizeof(storage));
+    int e = resolve_parent(path, start, AccessRights::CREATE, &parent, &name, storage, sizeof(storage));
     if (e)
         return e;
 
@@ -586,22 +640,42 @@ int Sysdeps<Mkdir>::operator()(const char *path, mode_t mode) {
 }
 
 int Sysdeps<Unlinkat>::operator()(int dirfd, const char *path, int flags) {
-    (void)flags;
+    if (flags & ~AT_REMOVEDIR)
+        return EINVAL;
     ensure_handles();
-    if (dirfd != AT_FDCWD)
-        return ENOTSUP;
+
+    HandleID start;
+    int error = path_start(dirfd, path, &start);
+    if (error)
+        return error;
+
+    if (!(flags & AT_REMOVEDIR) && path[strlen(path) - 1] == '/') {
+        // Never strip a trailing slash and then unlink a regular file.
+        HandleID target;
+        error = resolve_path_from(path, start, AccessRights(0), &target);
+        if (error)
+            return error;
+        struct stat st{};
+        error = stat_handle(target, &st);
+        ::sys_close(target);
+        return error ? error : (S_ISDIR(st.st_mode) ? EISDIR : ENOTDIR);
+    }
 
     char storage[4096];
     const char *name;
     HandleID parent;
-    int e = resolve_parent(path, AccessRights::REMOVE, &parent, &name, storage, sizeof(storage));
+    int e = resolve_parent(path, start, AccessRights::REMOVE, &parent, &name, storage, sizeof(storage));
     if (e)
         return e;
 
     DirectoryOp op{};
-    op.tag = DirectoryOp::Tag::DirectoryOp_Unlink;
-    op.unlink.name = reinterpret_cast<uintptr_t>(name);
-    op.unlink.name_len = strlen(name);
+    if (flags & AT_REMOVEDIR) {
+        op.tag = DirectoryOp::Tag::DirectoryOp_RemoveDir;
+        op.remove_dir = {reinterpret_cast<uintptr_t>(name), strlen(name)};
+    } else {
+        op.tag = DirectoryOp::Tag::DirectoryOp_Unlink;
+        op.unlink = {reinterpret_cast<uintptr_t>(name), strlen(name)};
+    }
 
     Invocation invocation{};
     invocation.tag = Invocation::Tag::Invocation_Directory;
@@ -614,6 +688,141 @@ int Sysdeps<Unlinkat>::operator()(int dirfd, const char *path, int flags) {
 
 int Sysdeps<Rmdir>::operator()(const char *path) {
     return sysdep<Unlinkat>(AT_FDCWD, path, AT_REMOVEDIR);
+}
+
+int Sysdeps<Rename>::operator()(const char *path, const char *new_path) {
+    return sysdep<Renameat>(AT_FDCWD, path, AT_FDCWD, new_path);
+}
+
+int Sysdeps<Renameat>::operator()(int olddirfd, const char *old_path,
+        int newdirfd, const char *new_path) {
+    ensure_handles();
+
+    HandleID old_start, new_start;
+    int error = path_start(olddirfd, old_path, &old_start);
+    if (error)
+        return error;
+    error = path_start(newdirfd, new_path, &new_start);
+    if (error)
+        return error;
+
+    // The rename operation takes bare names and has no directory-only flag.
+    if (old_path[strlen(old_path) - 1] == '/' || new_path[strlen(new_path) - 1] == '/')
+        return ENOTSUP;
+
+    char old_storage[4096], new_storage[4096];
+    const char *old_name, *new_name;
+    HandleID old_parent, new_parent;
+    error = resolve_parent(old_path, old_start, AccessRights::REMOVE,
+            &old_parent, &old_name, old_storage, sizeof(old_storage));
+    if (error)
+        return error;
+
+    error = resolve_parent(new_path, new_start, AccessRights::CREATE | AccessRights::REMOVE,
+            &new_parent, &new_name, new_storage, sizeof(new_storage));
+    if (error == EACCES)
+        error = resolve_parent(new_path, new_start, AccessRights::CREATE,
+                &new_parent, &new_name, new_storage, sizeof(new_storage));
+    if (!error) {
+        Invocation inv{};
+        inv.tag = Invocation::Tag::Invocation_Directory;
+        inv.directory._0.tag = DirectoryOp::Tag::DirectoryOp_Rename;
+        inv.directory._0.rename = {
+            reinterpret_cast<uintptr_t>(old_name), strlen(old_name), new_parent,
+            reinterpret_cast<uintptr_t>(new_name), strlen(new_name),
+        };
+        error = map_error(::sys_invoke(old_parent, &inv).error);
+        ::sys_close(new_parent);
+    }
+    ::sys_close(old_parent);
+    return error;
+}
+
+static int metadata_at(int dirfd, const char *path, int flags, const FileOp *op) {
+    if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW))
+        return EINVAL;
+    if (!path)
+        return EFAULT;
+    ensure_handles();
+
+    HandleID handle;
+    const bool by_fd = !*path && (flags & AT_EMPTY_PATH);
+    int error;
+    if (by_fd) {
+        if (dirfd == AT_FDCWD) {
+            handle = g_cwd_handle;
+            error = 0;
+        } else {
+            error = fd_handle(dirfd, &handle);
+        }
+    } else {
+        HandleID start;
+        error = path_start(dirfd, path, &start);
+        if (error)
+            return error;
+        error = resolve_path_from(path, start, op ? AccessRights::MUTATE : AccessRights(0), &handle);
+    }
+    if (error)
+        return error;
+
+    if (!by_fd && path[strlen(path) - 1] == '/') {
+        struct stat st{};
+        error = stat_handle(handle, &st);
+        if (error || !S_ISDIR(st.st_mode)) {
+            ::sys_close(handle);
+            return error ? error : ENOTDIR;
+        }
+    }
+
+    if (op) {
+        Invocation inv{};
+        inv.tag = Invocation::Tag::Invocation_File;
+        inv.file._0 = *op;
+        error = map_error(::sys_invoke(handle, &inv).error);
+    } else {
+        // A no-op chown still validates its target.
+        struct stat st{};
+        error = stat_handle(handle, &st);
+    }
+    if (!by_fd)
+        ::sys_close(handle);
+    return error;
+}
+
+int Sysdeps<Chmod>::operator()(const char *path, mode_t mode) {
+    return sysdep<Fchmodat>(AT_FDCWD, path, mode, 0);
+}
+
+int Sysdeps<Fchmod>::operator()(int fd, mode_t mode) {
+    if (fd < 0)
+        return EBADF;
+    return sysdep<Fchmodat>(fd, "", mode, AT_EMPTY_PATH);
+}
+
+int Sysdeps<Fchmodat>::operator()(int dirfd, const char *path, mode_t mode, int flags) {
+    if (mode & (S_ISUID | S_ISGID | S_ISVTX))
+        return ENOTSUP;
+
+    FileOp op{};
+    op.tag = FileOp::Tag::FileOp_ChangePermissions;
+    // Vespertine models owner and other permissions.
+    op.change_permissions.new_ = static_cast<uint16_t>(mode & 0707);
+    return metadata_at(dirfd, path, flags, &op);
+}
+
+int Sysdeps<Fchownat>::operator()(int dirfd, const char *path, uid_t owner, gid_t group, int flags) {
+    // The kernel exposes group zero and has no group ownership operation.
+    if (group != static_cast<gid_t>(-1) && group != 0)
+        return ENOTSUP;
+    if (owner == static_cast<uid_t>(-1))
+        return metadata_at(dirfd, path, flags, nullptr);
+    if (owner > UINT16_MAX)
+        return EINVAL;
+
+    FileOp op{};
+    op.tag = FileOp::Tag::FileOp_ChangeOwner;
+    op.change_owner.new_ = static_cast<UserID>(owner);
+    return metadata_at(dirfd, path, flags, &op);
 }
 
 int Sysdeps<Chdir>::operator()(const char *path) {

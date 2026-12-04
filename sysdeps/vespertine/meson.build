@@ -44,6 +44,15 @@ if not headers_only
         error('Set -Dvespertine_sysroot to the staged Vespertine filesystem')
     endif
 
+    custom_target('crt1',
+        input: 'generic/crt1.S',
+        output: 'crt1.o',
+        command: c_compiler.cmd_array() + ['--target=x86_64-unknown-elf', '-c', '@INPUT@', '-o', '@OUTPUT@'],
+        build_by_default: true,
+        install: true,
+        install_dir: get_option('libdir'),
+    )
+
     vespertine_libdir = vespertine_root / 'System' / 'Libraries'
     libc_deps += declare_dependency(compile_args: [
         '-iquote', vespertine_root / 'System' / 'Headers',

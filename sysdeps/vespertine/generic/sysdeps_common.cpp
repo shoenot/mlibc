@@ -35,6 +35,10 @@ int map_error(SysError err) {
         case SysError::UnknownSyscall: return ENOSYS;
         case SysError::ThreadSpawnFail: return EAGAIN;
         case SysError::BufferFull: return ENOBUFS;
+        case SysError::IsDirectory: return EISDIR;
+        case SysError::DirectoryNotEmpty: return ENOTEMPTY;
+        case SysError::NotDirectory: return ENOTDIR;
+        case SysError::CrossDeviceLink: return EXDEV;
         case SysError::BrokenPipe: return EPIPE;
         default: return EIO;
     }

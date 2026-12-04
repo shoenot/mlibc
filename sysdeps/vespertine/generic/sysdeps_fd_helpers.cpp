@@ -695,7 +695,7 @@ int resolve_path(const char *path, AccessRights rights, HandleID *handle) {
     return resolve_path_from(path, g_cwd_handle, rights, handle);
 }
 
-int resolve_parent(const char *path, AccessRights rights, HandleID *parent, const char **name, char *storage, size_t storage_size) {
+int resolve_parent(const char *path, HandleID start, AccessRights rights, HandleID *parent, const char **name, char *storage, size_t storage_size) {
     size_t length = strlen(path);
     if (!length || length >= storage_size)
         return length ? ENAMETOOLONG : EINVAL;
@@ -717,7 +717,7 @@ int resolve_parent(const char *path, AccessRights rights, HandleID *parent, cons
         parent_path = storage;
     }
 
-    return resolve_path(parent_path, rights, parent);
+    return resolve_path_from(parent_path, start, rights, parent);
 }
 
 
