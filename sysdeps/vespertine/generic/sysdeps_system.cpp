@@ -19,7 +19,7 @@ int Sysdeps<Uname>::operator()(struct utsname *buf) {
     uintptr_t sysinfo_cap = find_capability(CAP_SYSINFO);
     const bool borrowed = sysinfo_cap != 0;
     if (!borrowed) {
-        int error = request_service("/System/Services/System", CAP_SYSINFO, AccessRights::READ, &sysinfo_cap);
+        int error = resolve_path("/System/Services/System", AccessRights::READ, &sysinfo_cap);
         if (error) return error;
     }
 

@@ -468,10 +468,15 @@ struct SpawnCredentials {
 
 struct ProcManOp {
   enum class Tag {
+    /// Creates a process from an executable handle. Arguments are supplied as NUL-terminated strings in a single buffer.
+    /// start_suspended defers enqueueing the initial thread until Resume.
     ProcManOp_Spawn,
     ProcManOp_List,
     ProcManOp_Open,
+    ProcManOp_CreateNamespace,
   };
+
+
 
   struct ProcManOp_Spawn_Body {
     uintptr_t name_ptr;
@@ -494,6 +499,7 @@ struct ProcManOp {
   };
 
   struct ProcManOp_List_Body {
+    uint32_t request_id;
     uintptr_t offset;
     HandleID sink;
   };
@@ -503,11 +509,17 @@ struct ProcManOp {
     AccessRights rights;
   };
 
+  struct ProcManOp_CreateNamespace_Body {
+    uintptr_t bindings_ptr;
+    uintptr_t bindings_len;
+  };
+
   Tag tag;
   union {
     ProcManOp_Spawn_Body spawn;
     ProcManOp_List_Body list;
     ProcManOp_Open_Body open;
+    ProcManOp_CreateNamespace_Body create_namespace;
   };
 };
 
@@ -523,22 +535,6 @@ struct MemManOp {
   Tag tag;
   union {
     MemManOp_CreatePool_Body create_pool;
-  };
-};
-
-struct BrokerOp {
-  enum class Tag {
-    BrokerOp_Request,
-  };
-
-  struct BrokerOp_Request_Body {
-    CapabilityID capability;
-    AccessRights requested_rights;
-  };
-
-  Tag tag;
-  union {
-    BrokerOp_Request_Body request;
   };
 };
 
@@ -633,6 +629,7 @@ struct PortalOp {
     PortalOp_Offer,
     PortalOp_Accept,
     PortalOp_Revoke,
+    PortalOp_Connect,
   };
 
   struct PortalOp_Create_Body {
@@ -654,12 +651,18 @@ struct PortalOp {
     uintptr_t offer_id;
   };
 
+  struct PortalOp_Connect_Body {
+    CapabilityID capability;
+    AccessRights requested_rights;
+  };
+
   Tag tag;
   union {
     PortalOp_Create_Body create;
     PortalOp_Offer_Body offer;
     PortalOp_Accept_Body accept;
     PortalOp_Revoke_Body revoke;
+    PortalOp_Connect_Body connect;
   };
 };
 
@@ -734,6 +737,8 @@ struct SysInfoSnapshot {
     uint64_t uptime_ns;
     uint64_t managed_memory_bytes;
     uint64_t free_memory_bytes;
+    uint64_t total_root_bytes;
+    uint64_t used_root_bytes;
 
     uint8_t kernel_name[32];
     uint8_t kernel_version[64];
@@ -758,6 +763,60 @@ struct InfoOp {
     };
 };
 
+struct VolumeOp {
+  enum class Tag {
+    VolumeOp_Mount,
+    VolumeOp_ExportSubtree,
+    VolumeOp_GetDiskUsage,
+  };
+
+  struct VolumeOp_Mount_Body {
+    AccessRights ceiling;
+  };
+
+  struct VolumeOp_ExportSubtree_Body {
+    HandleID namespace_;
+    uintptr_t path_ptr;
+    uintptr_t path_len;
+    AccessRights ceiling;
+  };
+
+  struct VolumeOp_GetDiskUsage_Body {
+    uintptr_t buffer_ptr;
+  };
+
+  Tag tag;
+  union {
+    VolumeOp_Mount_Body mount;
+    VolumeOp_ExportSubtree_Body export_subtree;
+    VolumeOp_GetDiskUsage_Body get_disk_usage;
+  };
+};
+
+struct NamespaceMountOp {
+  enum class Tag {
+    NamespaceMountOp_AttachRoot,
+    NamespaceMountOp_AttachAt,
+  };
+
+  struct NamespaceMountOp_AttachRoot_Body {
+    HandleID source;
+  };
+
+  struct NamespaceMountOp_AttachAt_Body {
+    HandleID parent;
+    uintptr_t name_ptr;
+    uintptr_t name_len;
+    HandleID source;
+  };
+
+  Tag tag;
+  union {
+    NamespaceMountOp_AttachRoot_Body attach_root;
+    NamespaceMountOp_AttachAt_Body attach_at;
+  };
+};
+
 struct Invocation {
   enum class Tag {
     Invocation_Ping,
@@ -769,7 +828,7 @@ struct Invocation {
     Invocation_Thread,
     Invocation_ProcessManager,
     Invocation_MemoryManager,
-    Invocation_Broker,
+    Invocation_Reserved9,
     Invocation_MemPool,
     Invocation_Clock,
     Invocation_Socket,
@@ -778,10 +837,12 @@ struct Invocation {
     Invocation_Notification,
     Invocation_IoQueue,
     Invocation_SetEvent,
+    Invocation_Volume,
+    Invocation_NamespaceMount,
   };
 
   struct Invocation_Info_Body {
-      InfoOp _0;
+    InfoOp _0;
   };
 
   struct Invocation_Directory_Body {
@@ -812,10 +873,6 @@ struct Invocation {
     MemManOp _0;
   };
 
-  struct Invocation_Broker_Body {
-    BrokerOp _0;
-  };
-
   struct Invocation_MemPool_Body {
     MemPoolOp _0;
   };
@@ -840,12 +897,20 @@ struct Invocation {
     NotificationOp _0;
   };
 
+  struct Invocation_IoQueue_Body {
+    IoQueueOp _0;
+  };
+
   struct Invocation_SetEvent_Body {
     Signal signals;
   };
 
-  struct Invocation_IoQueue_Body {
-    IoQueueOp _0;
+  struct Invocation_Volume_Body {
+    VolumeOp _0;
+  };
+
+  struct Invocation_NamespaceMount_Body {
+    NamespaceMountOp _0;
   };
 
   Tag tag;
@@ -858,7 +923,6 @@ struct Invocation {
     Invocation_Thread_Body thread;
     Invocation_ProcessManager_Body process_manager;
     Invocation_MemoryManager_Body memory_manager;
-    Invocation_Broker_Body broker;
     Invocation_MemPool_Body mem_pool;
     Invocation_Clock_Body clock;
     Invocation_Socket_Body socket;
@@ -867,6 +931,8 @@ struct Invocation {
     Invocation_Notification_Body notification;
     Invocation_IoQueue_Body io_queue;
     Invocation_SetEvent_Body set_event;
+    Invocation_Volume_Body volume;
+    Invocation_NamespaceMount_Body namespace_mount;
   };
 };
 
@@ -888,9 +954,11 @@ static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, priority) == 24);
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_SpawnThread) == 3);
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Exit) == 10);
 static_assert(static_cast<unsigned>(ThreadOp::ThreadOp_Join) == 1);
-static_assert(sizeof(SysInfoSnapshot) == 360);
+static_assert(sizeof(SysInfoSnapshot) == 376);
 static_assert(offsetof(SysInfoSnapshot, uptime_ns) == 32);
-static_assert(offsetof(SysInfoSnapshot, kernel_name) == 56);
+static_assert(offsetof(SysInfoSnapshot, total_root_bytes) == 56);
+static_assert(offsetof(SysInfoSnapshot, used_root_bytes) == 64);
+static_assert(offsetof(SysInfoSnapshot, kernel_name) == 72);
 static_assert(sizeof(InfoOp) == 24);
 static_assert(offsetof(InfoOp, get_snapshot) == 8);
 static_assert(offsetof(InfoOp::InfoOp_GetSnapshot_Body, len) == 8);
@@ -916,3 +984,12 @@ struct WinSize {
 
 static_assert(offsetof(Invocation, set_event) == 8);
 static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_SetEvent) == 17);
+
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Reserved9) == 9);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Portal) == 13);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Volume) == 18);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_NamespaceMount) == 19);
+static_assert(static_cast<unsigned>(PortalOp::Tag::PortalOp_Connect) == 4);
+static_assert(offsetof(Invocation, portal) == 8);
+static_assert(offsetof(PortalOp, connect) == 8);
+static_assert(offsetof(PortalOp::PortalOp_Connect_Body, requested_rights) == 8);

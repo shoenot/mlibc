@@ -9,7 +9,7 @@ int Sysdeps<ClockGet>::operator()(int clock, time_t *secs, long *nanos) {
     uintptr_t sys_clock = find_capability(CAP_CLOCK);
     const bool borrowed = sys_clock != 0;
     if (!borrowed) {
-        int error = request_service("/System/Services/Clock", CAP_CLOCK, AccessRights::READ, &sys_clock);
+        int error = resolve_path("/System/Services/Clock", AccessRights::READ, &sys_clock);
         if (error) return error;
     }
 
