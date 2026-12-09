@@ -52,12 +52,7 @@ struct PollPins {
 };
 
 int monotonic_ns(size_t &now) {
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_Proc;
-    inv.proc._0.tag = ProcOp::Tag::ProcOp_GetMonotonicTime;
-    auto result = sys_invoke(g_self_handle, &inv);
-    now = result.value;
-    return map_error(result.error);
+    return mlibc::local_monotonic_ns(&now);
 }
 
 int wait_forever_without_fds() {

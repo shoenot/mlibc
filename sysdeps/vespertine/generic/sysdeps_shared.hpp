@@ -28,6 +28,7 @@ extern HandleID g_root_handle;
 extern HandleID g_cwd_handle;
 extern HandleID g_self_handle;
 extern HandleID g_sink_handle;
+extern HandleID g_report_handle;
 extern HandleID g_mem_pool;
 #define STATIC_FD_BOOTSTRAP_CAP 256
 extern FdTable g_fd_table;
@@ -51,6 +52,7 @@ int create_socket_pair(HandleID *read_end, HandleID *write_end);
 int stat_handle(HandleID handle, struct stat *statbuf);
 int read_exact_handle(HandleID handle, void *buffer, size_t size, bool *eof);
 char *find_last_char(char *string, char character);
+int local_monotonic_ns(size_t *now);
 
 
 #ifndef MLIBC_BUILDING_RTLD
@@ -80,6 +82,16 @@ bool pipeline_read(int fd, void *buf, size_t count,
 bool pipeline_write(int fd, const void *buf, size_t count,
                     ssize_t *bytes_written, int &error);
 bool pipeline_stat(int fd, struct stat *out);
+
+// What a spawn needs to pass an fd down to a child.
+struct FdView {
+    HandleID handle;
+    int status_flags;
+    bool cloexec;
+    bool pipeline_input;
+    bool pipeline_output;
+};
+bool describe_fd(int fd, FdView *out);
 #endif
 
 } // namespace mlibc

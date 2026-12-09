@@ -54,6 +54,7 @@ struct VespertineSysdepTags :
     VmUnmap,
     VmProtect,
     ClockGet,
+    Sleep,
     Tcgetattr,
     Tcsetattr,
     Tcgetwinsize,
@@ -63,7 +64,11 @@ struct VespertineSysdepTags :
     GetGid,
     GetEgid,
     Madvise,
-    Uname
+    Uname,
+    Pipe,
+    Waitpid,
+    Execve,
+    PosixSpawn
 {};
 
 template<typename Tag>

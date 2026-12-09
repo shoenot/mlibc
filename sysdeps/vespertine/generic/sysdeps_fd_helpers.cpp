@@ -69,6 +69,16 @@ void mark_pipeline_output(int fd) {
         fd_descriptions[fd]->packet_output = true;
 }
 
+bool describe_fd(int fd, FdView *out) {
+    ScopedLock guard{fd_table_lock};
+    if (!valid_slot(fd) || !fd_descriptions[fd])
+        return false;
+    const auto *description = fd_descriptions[fd];
+    *out = {description->handle, description->status_flags, (fd_flags[fd] & FD_CLOEXEC) != 0,
+            description->packet_input, description->packet_output};
+    return true;
+}
+
 bool pipeline_stat(int fd, struct stat *out) {
     ScopedLock guard{fd_table_lock};
 
@@ -236,9 +246,9 @@ static int ensure_packet_input(OpenDescription &description) {
     }
     if (!description.cursor_event) {
         Invocation inv{};
-        inv.tag = Invocation::Tag::Invocation_MemPool;
-        inv.mem_pool._0.tag = MemPoolOp::Tag::MemPoolOp_CreateEvent;
-        auto result = sys_invoke(g_mem_pool, &inv);
+        inv.tag = Invocation::Tag::Invocation_Local;
+        inv.local._0.tag = LocalOp::Tag::LocalOp_CreateEvent;
+        auto result = sys_invoke(HANDLE_LOCAL, &inv);
         if (result.error != SysError::Success)
             return map_error(result.error);
         description.cursor_event = result.value;
@@ -561,25 +571,11 @@ int resolve_path_from(const char *path, HandleID start, AccessRights rights, Han
 }
 
 int create_socket_pair(HandleID *read_end, HandleID *write_end) {
-    const HandleID inherited = find_capability(CAP_SOCKFAC);
-    HandleID factory = inherited;
-    if (!inherited) {
-        int error = resolve_path("/System/Services/Socket", AccessRights::CREATE, &factory);
-        if (error)
-            return error;
-    }
-    SocketOp socket_op{};
-    socket_op.tag = SocketOp::Tag::SocketOp_Create;
-
     Invocation invocation{};
-    invocation.tag = Invocation::Tag::Invocation_Socket;
-    invocation.socket._0 = socket_op;
+    invocation.tag = Invocation::Tag::Invocation_Local;
+    invocation.local._0.tag = LocalOp::Tag::LocalOp_CreateSocketPair;
 
-    SyscallResult result = ::sys_invoke(factory, &invocation);
-
-    if (!inherited)
-        ::sys_close(factory);
-
+    SyscallResult result = ::sys_invoke(HANDLE_LOCAL, &invocation);
     if (result.error != SysError::Success)
         return map_error(result.error);
 
@@ -697,5 +693,38 @@ int resolve_parent(const char *path, HandleID start, AccessRights rights, Handle
 
 
 
+
+#ifndef MLIBC_BUILDING_RTLD
+// A pipe is a packet pipe with both ends marked as pipelines: bytes travel as byte
+// packets, the same as on a launch's std channels, so it can be handed to a child.
+int Sysdeps<Pipe>::operator()(int *fds, int flags) {
+    ensure_handles();
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK))
+        return EINVAL;
+
+    Invocation invocation{};
+    invocation.tag = Invocation::Tag::Invocation_Local;
+    invocation.local._0.tag = LocalOp::Tag::LocalOp_CreatePacketPipe;
+    SyscallResult result = ::sys_invoke(HANDLE_LOCAL, &invocation);
+    if (result.error != SysError::Success)
+        return map_error(result.error);
+
+    const HandleID read_end = result.value & 0xFFFFFFFFu;
+    const HandleID write_end = result.value >> 32;
+
+    // install_fd closes the handle it was given when it fails
+    if (int error = install_fd(read_end, &fds[0], O_RDONLY | flags)) {
+        ::sys_close(write_end);
+        return error;
+    }
+    if (int error = install_fd(write_end, &fds[1], O_WRONLY | flags)) {
+        close_fd_slot(fds[0]);
+        return error;
+    }
+    mark_pipeline_input(fds[0]);
+    mark_pipeline_output(fds[1]);
+    return 0;
+}
+#endif
 
 } // namespace mlibc

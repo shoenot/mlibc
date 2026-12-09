@@ -2,10 +2,11 @@
 
 const ProcessInitPackage *g_init_pkg = nullptr;
 
-HandleID g_root_handle = 0;
+HandleID g_root_handle = VESPERTINE_HANDLE_ROOT;
 HandleID g_cwd_handle = VESPERTINE_HANDLE_CWD;
-HandleID g_self_handle = 1;
-HandleID g_sink_handle = 3; // Default debug sink
+HandleID g_self_handle = VESPERTINE_HANDLE_SELF;
+HandleID g_sink_handle = VESPERTINE_HANDLE_SINK;
+HandleID g_report_handle = HANDLE_NONE;
 HandleID g_mem_pool = VESPERTINE_HANDLE_MEMORY_POOL;
 
 static HandleID bootstrap_fds[STATIC_FD_BOOTSTRAP_CAP] = {0, 0, 0};
@@ -40,6 +41,7 @@ int map_error(SysError err) {
         case SysError::NotDirectory: return ENOTDIR;
         case SysError::CrossDeviceLink: return EXDEV;
         case SysError::BrokenPipe: return EPIPE;
+        case SysError::TypeMismatch: return EINVAL;
         default: return EIO;
     }
 }
@@ -74,6 +76,10 @@ static ProcessInitPackage *find_init_package(uintptr_t *stack) {
 
 extern "C" [[gnu::weak]] uintptr_t *entryStack;
 
+static bool present(HandleID handle) {
+    return handle != 0 && handle != HANDLE_NONE;
+}
+
 void ensure_handles() {
     static bool stack_initialized = false;
 
@@ -87,16 +93,52 @@ void ensure_handles() {
             g_root_handle = pkg->root_handle;
             g_cwd_handle = pkg->cwd_handle;
             g_sink_handle = pkg->sink_handle;
+            g_report_handle = pkg->report_handle;
             g_mem_pool = pkg->memory_pool_handle;
 
-            attach_owned_fd(STDIN_FILENO, pkg->source_handle, O_RDONLY);
-            attach_owned_fd(STDOUT_FILENO, pkg->sink_handle, O_WRONLY);
-            attach_owned_fd(STDERR_FILENO, pkg->sink_handle, O_WRONLY);
+            // A launch may leave any of the three channels out. stderr goes to the
+            // report channel (diagnostics for whoever started us), else to the sink.
+            const HandleID report = present(pkg->report_handle) ? pkg->report_handle : pkg->sink_handle;
+            const struct { int fd; HandleID handle; int flags; } standard[] = {
+                {STDIN_FILENO, pkg->source_handle, O_RDONLY},
+                {STDOUT_FILENO, pkg->sink_handle, O_WRONLY},
+                {STDERR_FILENO, report, O_WRONLY},
+            };
+            for (const auto &channel : standard) {
+                if (!present(channel.handle) || attach_owned_fd(channel.fd, channel.handle, channel.flags))
+                    continue;
 #ifndef MLIBC_BUILDING_RTLD
-            mark_pipeline_input(STDIN_FILENO);
-            mark_pipeline_output(STDOUT_FILENO);
-            mark_pipeline_output(STDERR_FILENO);
+                if (channel.fd == STDIN_FILENO)
+                    mark_pipeline_input(channel.fd);
+                else
+                    mark_pipeline_output(channel.fd);
 #endif
+            }
+
+            // fds a POSIX parent passed down, tagged CAP_FD_BASE + (kind << 12) + fd
+            for (size_t i = 0; i < pkg->capabilities_len; i++) {
+                const CapabilityGrant &grant = pkg->capabilities_ptr[i];
+                if (grant.capability < CAP_FD_BASE || grant.capability >= CAP_FD_END)
+                    continue;
+                const size_t offset = grant.capability - CAP_FD_BASE;
+                const int fd = static_cast<int>(offset & 0xfff);
+                const size_t kind = offset >> 12;
+                const bool readable = grant.rights.bits & AccessRights::READ;
+                const bool writable = grant.rights.bits & AccessRights::WRITE;
+                const int access = readable && writable ? O_RDWR : writable ? O_WRONLY : O_RDONLY;
+
+                close_fd_slot(fd);
+                if (attach_owned_fd(fd, grant.id, access))
+                    continue;
+#ifndef MLIBC_BUILDING_RTLD
+                if (kind == FD_PIPELINE_INPUT)
+                    mark_pipeline_input(fd);
+                else if (kind == FD_PIPELINE_OUTPUT)
+                    mark_pipeline_output(fd);
+#else
+                (void)kind;
+#endif
+            }
         }
 
         stack_initialized = true;

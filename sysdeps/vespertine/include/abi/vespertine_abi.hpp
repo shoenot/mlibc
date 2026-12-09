@@ -1,4 +1,7 @@
 #pragma once
+// Hand-maintained mirror of os/lib/vespertine-abi. Every layout here must match the
+// #[repr(C)] definitions there and the offsets decoded by os/lib/vespertine-abi/src/wire.rs.
+// The static_asserts at the bottom pin the parts the kernel decodes by offset.
 #include <stdarg.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -9,50 +12,63 @@
 
 using HandleID = uintptr_t;
 using UserID = uint16_t;
+using CapabilityID = uintptr_t;
+
+// HandleID::NONE and HandleID::LOCAL
+constexpr static const HandleID HANDLE_NONE = UINTPTR_MAX;
+constexpr static const HandleID HANDLE_LOCAL = UINTPTR_MAX - 1;
 
 constexpr static const uintptr_t AT_VESPERTINE_INITPKG = 0x6fff0001;
 
-constexpr static const uintptr_t TAG_ARG_FILE_0 = 4096;
+constexpr static const uintptr_t TAG_ARG_FILE_0 = 0x1000;
+constexpr static const uintptr_t TAG_ARG_FILE_1 = 0x1001;
 
-constexpr static const uintptr_t TAG_ARG_FILE_1 = 4097;
-
-using CapabilityID = uintptr_t;
-
-constexpr static const CapabilityID CAP_LOGGER = 8192;
-
-constexpr static const CapabilityID CAP_CLOCK = 8193;
-
-constexpr static const CapabilityID CAP_PROCMAN = 8194;
-
-constexpr static const CapabilityID CAP_SOCKFAC = 8195;
-
-constexpr static const CapabilityID CAP_PORTAL_FACTORY = 8196;
-
-constexpr static const CapabilityID CAP_FRAMEBUFFER = 8197;
-
-constexpr static const CapabilityID CAP_LOG_READER = 8198;
-
-constexpr static const CapabilityID CAP_SERIAL_WRITE = 8199;
-
-constexpr static const CapabilityID CAP_LIBC = 8200;
-
-constexpr static const CapabilityID CAP_LAUNCHER_CONNECT = 8448;
-
+constexpr static const CapabilityID CAP_LOGGER = 0x2000;
+constexpr static const CapabilityID CAP_PROCMAN = 0x2002;
+constexpr static const CapabilityID CAP_FRAMEBUFFER = 0x2005;
+constexpr static const CapabilityID CAP_LOG_READER = 0x2006;
+constexpr static const CapabilityID CAP_SERIAL_WRITE = 0x2007;
 constexpr static const CapabilityID CAP_SYSINFO = 0x2009;
+constexpr static const CapabilityID CAP_BOOT_VOLUME = 0x200a;
+constexpr static const CapabilityID CAP_READY = 0x200b;
+constexpr static const CapabilityID CAP_SPAWN = 0x200c;
 
-constexpr static const CapabilityID CAP_VREG_CONNECT = 8449;
-
-constexpr static const CapabilityID CAP_AUTH_CONNECT = 8450;
+constexpr static const CapabilityID CAP_LAUNCHER_CONNECT = 0x2100;
+constexpr static const CapabilityID CAP_VREG_CONNECT = 0x2101;
+constexpr static const CapabilityID CAP_AUTH_CONNECT = 0x2102;
 
 constexpr static const CapabilityID CAP_APP_TERM_REQUEST = 0x3000;
-
 constexpr static const CapabilityID CAP_APP_TERM_REPLY = 0x3001;
+constexpr static const CapabilityID CAP_TERM_CONNECT = 0x3002;
+
+constexpr static const CapabilityID CAP_SERVICE_PUBLISH = 0x9000;
+constexpr static const CapabilityID CAP_DEVICE_PUBLISH = 0x9001;
+
+constexpr static const CapabilityID CAP_FD_BASE = 0x10000;
+constexpr static const CapabilityID CAP_FD_END = 0x13000;
+constexpr static const size_t FD_PLAIN = 0;
+constexpr static const size_t FD_PIPELINE_INPUT = 1;
+constexpr static const size_t FD_PIPELINE_OUTPUT = 2;
 
 constexpr static const UserID SYSTEM_USER = 0;
+
+constexpr static const size_t PROC_NAME_LEN_MAX = 128;
+
+// Namespace bindings for ProcManOp::CreateNamespace. Each record is
+// [handle: u64 LE][kind: u8][rights: u8][path_len: u16 LE], then for TREE and SLOT a
+// descendant rights byte, then path_len UTF-8 bytes. There is no padding between records.
+constexpr static const size_t NAMESPACE_BINDINGS_MAX_BYTES = 16 * 1024;
+constexpr static const size_t NAMESPACE_BINDING_HEADER_LEN = 12;
+constexpr static const uint8_t NAMESPACE_BINDING_OBJECT = 0;
+constexpr static const uint8_t NAMESPACE_BINDING_TREE = 2;
+constexpr static const uint8_t NAMESPACE_BINDING_SLOT = 3;
+// An empty synthetic directory. The handle must be 0 and the rights empty.
+constexpr static const uint8_t NAMESPACE_BINDING_DIRECTORY = 4;
 
 struct CapabilityGrant {
     HandleID id;
     AccessRights rights;
+    AccessRights descendant_rights;
     CapabilityID capability;
 };
 
@@ -61,6 +77,8 @@ struct ProcessInitPackage {
     HandleID self_handle;
     HandleID source_handle;
     HandleID sink_handle;
+    // diagnostics for whoever started this process, HANDLE_NONE if there are none
+    HandleID report_handle;
     HandleID memory_pool_handle;
     HandleID cwd_handle;
     CapabilityGrant *capabilities_ptr;
@@ -68,16 +86,22 @@ struct ProcessInitPackage {
     uintptr_t argc;
     const char **argv;
     const char **envp;
+    AccessRights root_rights;
+    AccessRights root_descendant_rights;
+    AccessRights cwd_rights;
+    AccessRights cwd_descendant_rights;
 };
 
-static_assert(offsetof(CapabilityGrant, capability) == 16);
-static_assert(sizeof(CapabilityGrant) == 24);
-static_assert(offsetof(ProcessInitPackage, root_handle) == 0);
-static_assert(offsetof(ProcessInitPackage, self_handle) == 8);
-static_assert(offsetof(ProcessInitPackage, capabilities_ptr) == 48);
-static_assert(offsetof(ProcessInitPackage, capabilities_len) == 56);
-static_assert(offsetof(ProcessInitPackage, argc) == 64);
-static_assert(sizeof(ProcessInitPackage) == 88);
+// Where the kernel places a new process's standard handles.
+enum vespertine_std_handle {
+    VESPERTINE_HANDLE_ROOT = 0,
+    VESPERTINE_HANDLE_SELF = 1,
+    VESPERTINE_HANDLE_SOURCE = 2,
+    VESPERTINE_HANDLE_SINK = 3,
+    VESPERTINE_HANDLE_MEMORY_POOL = 4,
+    VESPERTINE_HANDLE_CWD = 5,
+    VESPERTINE_HANDLE_REPORT = 6,
+};
 
 enum class SysError : size_t {
     Success = 0,
@@ -102,6 +126,7 @@ enum class SysError : size_t {
     DirectoryNotEmpty = 36,
     NotDirectory = 37,
     CrossDeviceLink = 38,
+    TypeMismatch = 39,
     UnknownSyscall = 41,
     ThreadSpawnFail = 50,
 };
@@ -144,7 +169,7 @@ struct ProcInfo {
     UserID user;
     uint16_t name_len;
     uint16_t reserved;
-    uint8_t name[128];
+    uint8_t name[PROC_NAME_LEN_MAX];
     ProcState state;
     uintptr_t active_threads;
     uintptr_t memory_usage;
@@ -159,20 +184,51 @@ struct WaitItem {
     Signal pending;
 };
 
+// Invoked on HANDLE_LOCAL: operations on the calling process that need no capability.
+struct LocalOp {
+  enum class Tag {
+    LocalOp_CreateSocketPair,
+    LocalOp_CreatePacketPipe,
+    LocalOp_CreatePortal,
+    LocalOp_CreateEvent,
+    LocalOp_GetMonotonicTime,
+    LocalOp_GetRealTime,
+    LocalOp_Sleep,
+  };
 
-enum vespertine_std_handle {
-    VESPERTINE_HANDLE_ROOT = 0,
-    VESPERTINE_HANDLE_SELF = 1,
-    VESPERTINE_HANDLE_SOURCE = 2,
-    VESPERTINE_HANDLE_SINK = 3,
-    VESPERTINE_HANDLE_MEMORY_POOL = 4,
-    VESPERTINE_HANDLE_CWD = 5,
+  struct LocalOp_CreatePortal_Body {
+    CapabilityID capability;
+    AccessRights max_rights;
+  };
+
+  struct LocalOp_GetRealTime_Body {
+    uintptr_t s_ptr;
+    uintptr_t ns_ptr;
+  };
+
+  struct LocalOp_Sleep_Body {
+    uintptr_t ns;
+  };
+
+  Tag tag;
+  union {
+    LocalOp_CreatePortal_Body create_portal;
+    LocalOp_GetRealTime_Body get_real_time;
+    LocalOp_Sleep_Body sleep;
+  };
 };
 
 enum class ThreadOp {
   ThreadOp_Kill,
   ThreadOp_Join,
   ThreadOp_GetID,
+};
+
+enum class PathEdit : uint8_t {
+  CreateFile = 0,
+  CreateDirectory = 1,
+  Unlink = 2,
+  RemoveDirectory = 3,
 };
 
 struct DirectoryOp {
@@ -183,9 +239,19 @@ struct DirectoryOp {
     DirectoryOp_List,
     DirectoryOp_CreateFile,
     DirectoryOp_CreateDir,
+    // Resolves a path beneath the invoked namespace. Relative paths start at start.
     DirectoryOp_Resolve,
     DirectoryOp_RemoveDir,
     DirectoryOp_Rename,
+    DirectoryOp_OpenTyped,
+    DirectoryOp_OpenDirectory,
+    DirectoryOp_OpenBeneath,
+    DirectoryOp_ExportTree,
+    // Creates or removes the last component of a path. Create slots only work this way.
+    DirectoryOp_EditPath,
+    DirectoryOp_RenamePath,
+    // The path of a directory handle in the caller's view.
+    DirectoryOp_ViewPath,
   };
 
   struct DirectoryOp_Link_Body {
@@ -240,6 +306,54 @@ struct DirectoryOp {
     uintptr_t destination_name_len;
   };
 
+  struct DirectoryOp_OpenTyped_Body {
+    HandleID start;
+    uintptr_t path_ptr;
+    uintptr_t path_len;
+    AccessRights rights;
+    ObjectType expected;
+  };
+
+  struct DirectoryOp_OpenDirectory_Body {
+    HandleID start;
+    uintptr_t path_ptr;
+    uintptr_t path_len;
+    AccessRights rights;
+    AccessRights descendant_rights;
+  };
+
+  struct DirectoryOp_OpenBeneath_Body {
+    uintptr_t path_ptr;
+    uintptr_t path_len;
+    AccessRights rights;
+    AccessRights descendant_rights;
+  };
+
+  struct DirectoryOp_ExportTree_Body {
+    AccessRights rights;
+    AccessRights descendant_rights;
+  };
+
+  struct DirectoryOp_EditPath_Body {
+    HandleID start;
+    uintptr_t path_ptr;
+    uintptr_t path_len;
+    PathEdit edit;
+  };
+
+  struct DirectoryOp_RenamePath_Body {
+    HandleID start;
+    uintptr_t from_ptr;
+    uintptr_t from_len;
+    uintptr_t to_ptr;
+    uintptr_t to_len;
+  };
+
+  struct DirectoryOp_ViewPath_Body {
+    uintptr_t buffer_ptr;
+    uintptr_t buffer_len;
+  };
+
   Tag tag;
   union {
     DirectoryOp_Link_Body link;
@@ -251,6 +365,13 @@ struct DirectoryOp {
     DirectoryOp_Resolve_Body resolve;
     DirectoryOp_RemoveDir_Body remove_dir;
     DirectoryOp_Rename_Body rename;
+    DirectoryOp_OpenTyped_Body open_typed;
+    DirectoryOp_OpenDirectory_Body open_directory;
+    DirectoryOp_OpenBeneath_Body open_beneath;
+    DirectoryOp_ExportTree_Body export_tree;
+    DirectoryOp_EditPath_Body edit_path;
+    DirectoryOp_RenamePath_Body rename_path;
+    DirectoryOp_ViewPath_Body view_path;
   };
 };
 
@@ -390,7 +511,6 @@ struct ProcOp {
     ProcOp_SendSignal,
     ProcOp_ClaimNotifications,
     ProcOp_Exit,
-    ProcOp_GetMonotonicTime,
   };
 
   struct ProcOp_Terminate_Body {
@@ -411,6 +531,7 @@ struct ProcOp {
   struct ProcOp_InsertHandle_Body {
     HandleID source_handle;
     AccessRights rights;
+    AccessRights descendant_rights;
   };
 
   struct ProcOp_SetFsBase_Body {
@@ -451,7 +572,7 @@ struct ProcOp {
 };
 
 struct SpawnCredentials {
-  enum class Tag {
+  enum class Tag : uint32_t {
     SpawnCredentials_Inherit,
     SpawnCredentials_User,
   };
@@ -467,16 +588,17 @@ struct SpawnCredentials {
 };
 
 struct ProcManOp {
-  enum class Tag {
-    /// Creates a process from an executable handle. Arguments are supplied as NUL-terminated strings in a single buffer.
-    /// start_suspended defers enqueueing the initial thread until Resume.
-    ProcManOp_Spawn,
-    ProcManOp_List,
-    ProcManOp_Open,
-    ProcManOp_CreateNamespace,
+  enum class Tag : uint32_t {
+    // Spawn without descendant rights: the *_descendant_rights bytes and
+    // has_descendant_grants are ignored.
+    ProcManOp_SpawnWithoutDescendants = 0,
+    ProcManOp_List = 1,
+    ProcManOp_Open = 2,
+    ProcManOp_CreateNamespace = 3,
+    // Creates a process from an executable handle. Arguments are NUL-terminated strings
+    // in one buffer. start_suspended defers the initial thread until ProcOp::Resume.
+    ProcManOp_Spawn = 4,
   };
-
-
 
   struct ProcManOp_Spawn_Body {
     uintptr_t name_ptr;
@@ -484,10 +606,14 @@ struct ProcManOp {
     HandleID exec_handle;
     HandleID root_handle;
     AccessRights root_rights;
+    AccessRights root_descendant_rights;
     HandleID cwd_handle;
     AccessRights cwd_rights;
+    AccessRights cwd_descendant_rights;
     HandleID source;
     HandleID sink;
+    // diagnostics channel (WRITE), or HANDLE_NONE
+    HandleID report;
     SpawnCredentials credentials;
     uintptr_t capabilities_ptr;
     uintptr_t capabilities_len;
@@ -496,6 +622,10 @@ struct ProcManOp {
     uintptr_t env_buffer_ptr;
     uintptr_t env_buffer_len;
     bool start_suspended;
+    // interpret CapabilityGrant::descendant_rights
+    bool has_descendant_grants;
+    HandleID pool;
+    HandleID interpreter;
   };
 
   struct ProcManOp_List_Body {
@@ -544,7 +674,6 @@ struct MemPoolOp {
     MemPoolOp_CreateSubPool,
     MemPoolOp_RequestExpansion,
     MemPoolOp_CreateIoQueue,
-    MemPoolOp_CreateEvent,
   };
 
   struct MemPoolOp_AllocateVmo_Body {
@@ -572,33 +701,9 @@ struct MemPoolOp {
   };
 };
 
-struct ClockOp {
-  enum class Tag {
-    ClockOp_GetTimestamp,
-    ClockOp_Sleep,
-  };
-
-  struct ClockOp_GetTimestamp_Body {
-    uintptr_t s_ptr;
-    uintptr_t ns_ptr;
-  };
-
-  struct ClockOp_Sleep_Body {
-    uintptr_t ns;
-  };
-
-  Tag tag;
-  union {
-    ClockOp_GetTimestamp_Body get_timestamp;
-    ClockOp_Sleep_Body sleep;
-  };
-};
-
 struct SocketOp {
   enum class Tag {
-    SocketOp_Create,
     SocketOp_TryRead,
-    SocketOp_CreatePacketPipe,
     SocketOp_PublishPacket,
   };
 
@@ -625,16 +730,12 @@ struct SocketOp {
 
 struct PortalOp {
   enum class Tag {
-    PortalOp_Create,
     PortalOp_Offer,
     PortalOp_Accept,
     PortalOp_Revoke,
     PortalOp_Connect,
-  };
-
-  struct PortalOp_Create_Body {
-    CapabilityID capability;
-    AccessRights max_rights;
+    PortalOp_OfferWithDescendants,
+    PortalOp_AcceptWithDescendants,
   };
 
   struct PortalOp_Offer_Body {
@@ -656,13 +757,26 @@ struct PortalOp {
     AccessRights requested_rights;
   };
 
+  struct PortalOp_OfferWithDescendants_Body {
+    HandleID handle;
+    AccessRights max_rights;
+    AccessRights max_descendant_rights;
+  };
+
+  struct PortalOp_AcceptWithDescendants_Body {
+    uintptr_t offer_id;
+    AccessRights requested_rights;
+    AccessRights requested_descendant_rights;
+  };
+
   Tag tag;
   union {
-    PortalOp_Create_Body create;
     PortalOp_Offer_Body offer;
     PortalOp_Accept_Body accept;
     PortalOp_Revoke_Body revoke;
     PortalOp_Connect_Body connect;
+    PortalOp_OfferWithDescendants_Body offer_with_descendants;
+    PortalOp_AcceptWithDescendants_Body accept_with_descendants;
   };
 };
 
@@ -683,16 +797,16 @@ struct WaitOp {
     uintptr_t count;
   };
 
-  struct WaitOp_ManyUntil_Body {
-    uintptr_t items_ptr;
-    uintptr_t count;
-    uintptr_t deadline_ns;
-  };
-
   struct WaitOp_ManyTimed_Body {
     uintptr_t items_ptr;
     uintptr_t count;
     uintptr_t timeout_ns;
+  };
+
+  struct WaitOp_ManyUntil_Body {
+    uintptr_t items_ptr;
+    uintptr_t count;
+    uintptr_t deadline_ns;
   };
 
   Tag tag;
@@ -768,6 +882,7 @@ struct VolumeOp {
     VolumeOp_Mount,
     VolumeOp_ExportSubtree,
     VolumeOp_GetDiskUsage,
+    VolumeOp_ExportSubtreeForUser,
   };
 
   struct VolumeOp_Mount_Body {
@@ -785,41 +900,26 @@ struct VolumeOp {
     uintptr_t buffer_ptr;
   };
 
+  struct VolumeOp_ExportSubtreeForUser_Body {
+    HandleID namespace_;
+    uintptr_t path_ptr;
+    uintptr_t path_len;
+    AccessRights ceiling;
+    UserID user;
+  };
+
   Tag tag;
   union {
     VolumeOp_Mount_Body mount;
     VolumeOp_ExportSubtree_Body export_subtree;
     VolumeOp_GetDiskUsage_Body get_disk_usage;
-  };
-};
-
-struct NamespaceMountOp {
-  enum class Tag {
-    NamespaceMountOp_AttachRoot,
-    NamespaceMountOp_AttachAt,
-  };
-
-  struct NamespaceMountOp_AttachRoot_Body {
-    HandleID source;
-  };
-
-  struct NamespaceMountOp_AttachAt_Body {
-    HandleID parent;
-    uintptr_t name_ptr;
-    uintptr_t name_len;
-    HandleID source;
-  };
-
-  Tag tag;
-  union {
-    NamespaceMountOp_AttachRoot_Body attach_root;
-    NamespaceMountOp_AttachAt_Body attach_at;
+    VolumeOp_ExportSubtreeForUser_Body export_subtree_for_user;
   };
 };
 
 struct Invocation {
   enum class Tag {
-    Invocation_Ping,
+    Invocation_Local,
     Invocation_Info,
     Invocation_Directory,
     Invocation_File,
@@ -828,9 +928,7 @@ struct Invocation {
     Invocation_Thread,
     Invocation_ProcessManager,
     Invocation_MemoryManager,
-    Invocation_Reserved9,
     Invocation_MemPool,
-    Invocation_Clock,
     Invocation_Socket,
     Invocation_Portal,
     Invocation_Wait,
@@ -838,7 +936,10 @@ struct Invocation {
     Invocation_IoQueue,
     Invocation_SetEvent,
     Invocation_Volume,
-    Invocation_NamespaceMount,
+  };
+
+  struct Invocation_Local_Body {
+    LocalOp _0;
   };
 
   struct Invocation_Info_Body {
@@ -877,10 +978,6 @@ struct Invocation {
     MemPoolOp _0;
   };
 
-  struct Invocation_Clock_Body {
-    ClockOp _0;
-  };
-
   struct Invocation_Socket_Body {
     SocketOp _0;
   };
@@ -909,12 +1006,9 @@ struct Invocation {
     VolumeOp _0;
   };
 
-  struct Invocation_NamespaceMount_Body {
-    NamespaceMountOp _0;
-  };
-
   Tag tag;
   union {
+    Invocation_Local_Body local;
     Invocation_Info_Body info;
     Invocation_Directory_Body directory;
     Invocation_File_Body file;
@@ -924,7 +1018,6 @@ struct Invocation {
     Invocation_ProcessManager_Body process_manager;
     Invocation_MemoryManager_Body memory_manager;
     Invocation_MemPool_Body mem_pool;
-    Invocation_Clock_Body clock;
     Invocation_Socket_Body socket;
     Invocation_Portal_Body portal;
     Invocation_Wait_Body wait;
@@ -932,37 +1025,8 @@ struct Invocation {
     Invocation_IoQueue_Body io_queue;
     Invocation_SetEvent_Body set_event;
     Invocation_Volume_Body volume;
-    Invocation_NamespaceMount_Body namespace_mount;
   };
 };
-
-// Keep these in sync with lib/vespertine-abi/src/wire.rs.
-static_assert(sizeof(Invocation) == 152);
-static_assert(offsetof(Invocation, proc) == 8);
-static_assert(offsetof(Invocation, thread) == 8);
-static_assert(offsetof(Invocation, wait) == 8);
-static_assert(sizeof(WaitItem) == 16);
-static_assert(offsetof(WaitItem, pending) == 12);
-static_assert(offsetof(WaitOp, many_timed) == 8);
-static_assert(offsetof(WaitOp::WaitOp_ManyTimed_Body, timeout_ns) == 16);
-static_assert(static_cast<unsigned>(WaitOp::Tag::WaitOp_ManyTimed) == 2);
-static_assert(offsetof(ProcOp, spawn_thread) == 8);
-static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, entry) == 0);
-static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, arg) == 8);
-static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, stack_size) == 16);
-static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, priority) == 24);
-static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_SpawnThread) == 3);
-static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Exit) == 10);
-static_assert(static_cast<unsigned>(ThreadOp::ThreadOp_Join) == 1);
-static_assert(sizeof(SysInfoSnapshot) == 376);
-static_assert(offsetof(SysInfoSnapshot, uptime_ns) == 32);
-static_assert(offsetof(SysInfoSnapshot, total_root_bytes) == 56);
-static_assert(offsetof(SysInfoSnapshot, used_root_bytes) == 64);
-static_assert(offsetof(SysInfoSnapshot, kernel_name) == 72);
-static_assert(sizeof(InfoOp) == 24);
-static_assert(offsetof(InfoOp, get_snapshot) == 8);
-static_assert(offsetof(InfoOp::InfoOp_GetSnapshot_Body, len) == 8);
-static_assert(offsetof(Invocation, info) == 8);
 
 struct Termios {
   uint32_t c_iflag;
@@ -982,14 +1046,87 @@ struct WinSize {
   unsigned short ws_ypixel;
 };
 
-static_assert(offsetof(Invocation, set_event) == 8);
-static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_SetEvent) == 17);
+// Keep these in sync with os/lib/vespertine-abi (wire.rs decodes by these offsets).
+static_assert(sizeof(Invocation) == 176); // INVOCATION_WIRE_LEN
 
-static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Reserved9) == 9);
-static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Portal) == 13);
-static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Volume) == 18);
-static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_NamespaceMount) == 19);
-static_assert(static_cast<unsigned>(PortalOp::Tag::PortalOp_Connect) == 4);
-static_assert(offsetof(Invocation, portal) == 8);
-static_assert(offsetof(PortalOp, connect) == 8);
+static_assert(sizeof(CapabilityGrant) == 24);
+static_assert(offsetof(CapabilityGrant, rights) == 8);
+static_assert(offsetof(CapabilityGrant, descendant_rights) == 9);
+static_assert(offsetof(CapabilityGrant, capability) == 16);
+
+static_assert(offsetof(ProcessInitPackage, root_handle) == 0);
+static_assert(offsetof(ProcessInitPackage, self_handle) == 8);
+static_assert(offsetof(ProcessInitPackage, report_handle) == 32);
+static_assert(offsetof(ProcessInitPackage, memory_pool_handle) == 40);
+static_assert(offsetof(ProcessInitPackage, cwd_handle) == 48);
+static_assert(offsetof(ProcessInitPackage, capabilities_ptr) == 56);
+static_assert(offsetof(ProcessInitPackage, argc) == 72);
+static_assert(offsetof(ProcessInitPackage, envp) == 88);
+static_assert(offsetof(ProcessInitPackage, root_rights) == 96);
+static_assert(offsetof(ProcessInitPackage, cwd_descendant_rights) == 99);
+static_assert(sizeof(ProcessInitPackage) == 104);
+
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Local) == 0);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_MemPool) == 9);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Socket) == 10);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Portal) == 11);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_SetEvent) == 15);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Volume) == 16);
+static_assert(offsetof(Invocation, local) == 8);
+static_assert(offsetof(Invocation, proc) == 8);
+static_assert(offsetof(Invocation, set_event) == 8);
+
+static_assert(static_cast<unsigned>(LocalOp::Tag::LocalOp_Sleep) == 6);
+static_assert(offsetof(LocalOp, get_real_time) == 8);
+static_assert(offsetof(LocalOp::LocalOp_CreatePortal_Body, max_rights) == 8);
+
+static_assert(static_cast<unsigned>(DirectoryOp::Tag::DirectoryOp_ViewPath) == 15);
+static_assert(offsetof(DirectoryOp::DirectoryOp_OpenTyped_Body, expected) == 28);
+static_assert(offsetof(DirectoryOp::DirectoryOp_OpenDirectory_Body, descendant_rights) == 25);
+static_assert(offsetof(DirectoryOp::DirectoryOp_OpenBeneath_Body, descendant_rights) == 17);
+static_assert(offsetof(DirectoryOp::DirectoryOp_EditPath_Body, edit) == 24);
+static_assert(offsetof(DirectoryOp::DirectoryOp_RenamePath_Body, to_len) == 32);
+
+static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_SpawnThread) == 3);
+static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Exit) == 10);
+static_assert(offsetof(ProcOp, spawn_thread) == 8);
+static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, priority) == 24);
+static_assert(offsetof(ProcOp::ProcOp_InsertHandle_Body, descendant_rights) == 9);
+static_assert(static_cast<unsigned>(ThreadOp::ThreadOp_Join) == 1);
+
+static_assert(sizeof(ProcManOp) == 168);
+static_assert(offsetof(ProcManOp, spawn) == 8);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, root_rights) == 32);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, root_descendant_rights) == 33);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, cwd_handle) == 40);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, cwd_descendant_rights) == 49);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, source) == 56);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, sink) == 64);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, report) == 72);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, credentials) == 80);
+static_assert(offsetof(SpawnCredentials, user) == 4);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, capabilities_ptr) == 88);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, env_buffer_len) == 128);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, start_suspended) == 136);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, has_descendant_grants) == 137);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, pool) == 144);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, interpreter) == 152);
+static_assert(offsetof(ProcManOp::ProcManOp_List_Body, sink) == 16);
+
+static_assert(offsetof(SocketOp::SocketOp_PublishPacket_Body, display_ptr) == 8);
+static_assert(static_cast<unsigned>(PortalOp::Tag::PortalOp_AcceptWithDescendants) == 5);
 static_assert(offsetof(PortalOp::PortalOp_Connect_Body, requested_rights) == 8);
+static_assert(offsetof(PortalOp::PortalOp_OfferWithDescendants_Body, max_descendant_rights) == 9);
+
+static_assert(sizeof(WaitItem) == 16);
+static_assert(offsetof(WaitItem, pending) == 12);
+static_assert(static_cast<unsigned>(WaitOp::Tag::WaitOp_ManyTimed) == 2);
+static_assert(offsetof(WaitOp::WaitOp_ManyTimed_Body, timeout_ns) == 16);
+
+static_assert(offsetof(VolumeOp::VolumeOp_ExportSubtreeForUser_Body, user) == 26);
+
+static_assert(sizeof(SysInfoSnapshot) == 376);
+static_assert(offsetof(SysInfoSnapshot, uptime_ns) == 32);
+static_assert(offsetof(SysInfoSnapshot, kernel_name) == 72);
+static_assert(sizeof(InfoOp) == 24);
+static_assert(offsetof(InfoOp, get_snapshot) == 8);
