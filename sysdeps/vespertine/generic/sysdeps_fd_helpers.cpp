@@ -511,30 +511,38 @@ int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result) {
             return 0;
         case F_SETFL: {
             const int requested = va_arg(args, int);
-            if (requested & ~(O_ACCMODE | O_NONBLOCK))
+            if (requested & ~(O_ACCMODE | O_NONBLOCK | O_APPEND))
                 return ENOTSUP;
 
             const int nonblocking = requested & O_NONBLOCK;
-            if (nonblocking == (description.status_flags & O_NONBLOCK))
+            const int append = requested & O_APPEND;
+            const bool nonblocking_changed = nonblocking != (description.status_flags & O_NONBLOCK);
+            const bool append_changed = append != (description.status_flags & O_APPEND);
+            if (!nonblocking_changed && !append_changed)
                 return 0;
 
+            bool pipeline = false;
 #ifndef MLIBC_BUILDING_RTLD
-            if (description.packet_input || description.packet_output) {
-                description.status_flags = (description.status_flags & O_ACCMODE) | nonblocking;
-                return 0;
-            }
+            pipeline = description.packet_input || description.packet_output;
 #endif
 
-            // This backend treats nonblocking as a status flag on regular files.
-            // Inherited stream handles carry no authority to change their mode.
-            struct stat st{};
-            int error = stat_handle(description.handle, &st);
-            if (error && error != ENOTSUP)
-                return error;
-            if (error || !S_ISREG(st.st_mode))
-                return ENOTSUP;
+            if (!pipeline) {
+               if (nonblocking_changed) {
+                    struct stat st{};
+                    int error = stat_handle(description.handle, &st);
+                    if (error && error != ENOTSUP)
+                        return error;
+                    if (error || !S_ISREG(st.st_mode))
+                        return ENOTSUP;
+                }
 
-            description.status_flags = (description.status_flags & O_ACCMODE) | nonblocking;
+                if (append_changed) {
+                    if (int error = set_append(description.handle, append != 0))
+                        return error;
+                }
+            }
+
+            description.status_flags = (description.status_flags & O_ACCMODE) | nonblocking | append;
             return 0;
         }
         default:
@@ -582,6 +590,14 @@ int create_socket_pair(HandleID *read_end, HandleID *write_end) {
     *read_end = result.value & 0xFFFFFFFFu;
     *write_end = result.value >> 32;
     return 0;
+}
+
+int set_append(HandleID handle, bool enabled) {
+    Invocation invocation{};
+    invocation.tag = Invocation::Tag::Invocation_File;
+    invocation.file._0.tag = FileOp::Tag::FileOp_SetAppend;
+    invocation.file._0.set_append.enabled = enabled;
+    return map_error(::sys_invoke(handle, &invocation).error);
 }
 
 int stat_handle(HandleID handle, struct stat *statbuf) {

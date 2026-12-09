@@ -560,6 +560,13 @@ int Sysdeps<Open>::operator()(
         }
     }
     
+    if (flags & O_APPEND) {
+        if (int error = set_append(file_handle, true)) {
+            ::sys_close(file_handle);
+            return error;
+        }
+    }
+
     return install_fd(file_handle, fd, flags);
 }
 

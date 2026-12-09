@@ -17,32 +17,33 @@ size_t *g_fd_dir_offsets = bootstrap_fd_dir_offsets;
 
 int map_error(SysError err) {
     switch(err) {
-        case SysError::Success:         return 0;
-        case SysError::OutOfMemory:     return ENOMEM;
-        case SysError::PoolExhausted:   return ENOMEM;
-        case SysError::BadAddress:      return EFAULT;
-        case SysError::InvalidHandle:   return EBADF;
-        case SysError::AccessDenied:    return EACCES;
-        case SysError::InvalidArgument: return EINVAL;
-        case SysError::WouldBlock:      return EAGAIN;
-        case SysError::InvalidPointer: return EFAULT;
-        case SysError::NotFound: return ENOENT;
-        case SysError::NotMapped: return ENOMEM;
-        case SysError::NoSpace: return ENOSPC;
-        case SysError::Io: return EIO;
-        case SysError::NameTooLong: return ENAMETOOLONG;
-        case SysError::InvalidEncoding: return EILSEQ;
-        case SysError::UnsupportedOperation: return ENOTSUP;
-        case SysError::UnknownSyscall: return ENOSYS;
-        case SysError::ThreadSpawnFail: return EAGAIN;
-        case SysError::BufferFull: return ENOBUFS;
-        case SysError::IsDirectory: return EISDIR;
-        case SysError::DirectoryNotEmpty: return ENOTEMPTY;
-        case SysError::NotDirectory: return ENOTDIR;
-        case SysError::CrossDeviceLink: return EXDEV;
-        case SysError::BrokenPipe: return EPIPE;
-        case SysError::TypeMismatch: return EINVAL;
-        default: return EIO;
+        case SysError::Success:                 return 0;
+        case SysError::OutOfMemory:             return ENOMEM;
+        case SysError::PoolExhausted:           return ENOMEM;
+        case SysError::BadAddress:              return EFAULT;
+        case SysError::InvalidHandle:           return EBADF;
+        case SysError::AccessDenied:            return EACCES;
+        case SysError::InvalidArgument:         return EINVAL;
+        case SysError::WouldBlock:              return EAGAIN;
+        case SysError::InvalidPointer:          return EFAULT;
+        case SysError::NotFound:                return ENOENT;
+        case SysError::NotMapped:               return ENOMEM;
+        case SysError::NoSpace:                 return ENOSPC;
+        case SysError::Io:                      return EIO;
+        case SysError::NameTooLong:             return ENAMETOOLONG;
+        case SysError::InvalidEncoding:         return EILSEQ;
+        case SysError::UnsupportedOperation:    return ENOTSUP;
+        case SysError::UnknownSyscall:          return ENOSYS;
+        case SysError::ThreadSpawnFail:         return EAGAIN;
+        case SysError::BufferFull:              return ENOBUFS;
+        case SysError::IsDirectory:             return EISDIR;
+        case SysError::DirectoryNotEmpty:       return ENOTEMPTY;
+        case SysError::NotDirectory:            return ENOTDIR;
+        case SysError::CrossDeviceLink:         return EXDEV;
+        case SysError::BrokenPipe:              return EPIPE;
+        case SysError::TypeMismatch:            return EINVAL;
+        case SysError::TextBusy:                return ETXTBSY;
+        default:                                return EIO;
     }
 }
 
@@ -108,6 +109,9 @@ void ensure_handles() {
                 if (!present(channel.handle) || attach_owned_fd(channel.fd, channel.handle, channel.flags))
                     continue;
 #ifndef MLIBC_BUILDING_RTLD
+                struct stat st{};
+                if (!stat_handle(channel.handle, &st) && S_ISREG(st.st_mode))
+                    continue;
                 if (channel.fd == STDIN_FILENO)
                     mark_pipeline_input(channel.fd);
                 else

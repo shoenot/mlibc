@@ -62,8 +62,6 @@ namespace {
 
 constexpr size_t MAX_CHILDREN = 64;
 constexpr int MAX_CHILD_FDS = 256;
-// the kernel copies grants, args and env into one page
-constexpr size_t SPAWN_BUFFER = 4096;
 constexpr size_t PHDR_SIZE = 56;
 constexpr size_t MAX_PHDRS = 64;
 
@@ -87,7 +85,9 @@ struct ChildFd {
 
 ChildFd child_fds[MAX_CHILD_FDS];
 int opened_fds[MAX_CHILD_FDS];
-alignas(CapabilityGrant) char spawn_buffer[SPAWN_BUFFER];
+// one per inherited fd from 3 up, plus spawn
+CapabilityGrant grants[MAX_CHILD_FDS - 3 + 1];
+static_assert(sizeof grants / sizeof *grants <= SPAWN_GRANTS_MAX);
 unsigned char phdr_table[PHDR_SIZE * MAX_PHDRS];
 
 int read_at(HandleID file, size_t offset, void *buffer, size_t len) {
@@ -139,18 +139,23 @@ int interpreter_of(HandleID image, char *path, size_t size) {
     return 0;
 }
 
-// NUL-terminated strings, back to back.
-int pack(char *const list[], char *buffer, size_t capacity, size_t *used) {
-    size_t at = 0;
+// Bytes the strings take with their NULs, and how many there are.
+size_t measure(char *const list[], size_t *count) {
+    size_t bytes = 0, n = 0;
+    for (; list && list[n]; n++)
+        bytes += strlen(list[n]) + 1;
+    *count = n;
+    return bytes;
+}
+
+// NUL-terminated strings, back to back. Returns the end.
+char *pack(char *const list[], char *out) {
     for (size_t i = 0; list && list[i]; i++) {
         const size_t len = strlen(list[i]) + 1;
-        if (len > capacity - at)
-            return E2BIG;
-        memcpy(buffer + at, list[i], len);
-        at += len;
+        memcpy(out, list[i], len);
+        out += len;
     }
-    *used = at;
-    return 0;
+    return out;
 }
 
 // posix_spawnp searches the caller's PATH, and only for a name without a slash.
@@ -243,17 +248,20 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
     }
 
     for (int fd = 0; fd < MAX_CHILD_FDS; fd++)
-        child_fds[fd].set = describe_fd(fd, &child_fds[fd].view) && !child_fds[fd].view.cloexec;
+        child_fds[fd].set = describe_fd(fd, &child_fds[fd].view);
 
     size_t opened_count = 0;
     HandleID cwd = HANDLE_NONE;
     HandleID image = HANDLE_NONE;
     HandleID interpreter = HANDLE_NONE;
+    char *strings = nullptr;
     auto release = [&] {
+        free(strings);
         for (size_t i = 0; i < opened_count; i++)
             close_fd_slot(opened_fds[i]);
+        // resolve_path leaves 0 behind when it fails, and handle 0 is our root
         for (HandleID handle : {cwd, image, interpreter}) {
-            if (handle != HANDLE_NONE)
+            if (handle != HANDLE_NONE && handle != 0)
                 sys_close(handle);
         }
     };
@@ -316,21 +324,26 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
         return error;
     }
 
-    // 0, 1 and 2 are pipelines. Redirecting them to anything else is the shell's job.
+    // the actions ran with close-on-exec fds still open; now the exec closes them
+    for (int fd = 0; fd < MAX_CHILD_FDS; fd++) {
+        if (child_fds[fd].set && child_fds[fd].view.cloexec)
+            child_fds[fd].set = false;
+    }
+
     HandleID stdio[3] = {HANDLE_NONE, HANDLE_NONE, HANDLE_NONE};
     for (int fd = 0; fd < 3; fd++) {
         if (!child_fds[fd].set)
             continue;
         const FdView &view = child_fds[fd].view;
-        if (fd == 0 ? !view.pipeline_input : !view.pipeline_output) {
+        const bool pipeline = fd == 0 ? view.pipeline_input : view.pipeline_output;
+        struct stat st{};
+        if (!pipeline && (stat_handle(view.handle, &st) || !S_ISREG(st.st_mode))) {
             release();
             return ENOTSUP;
         }
         stdio[fd] = view.handle;
     }
 
-    // one page: grants, then args, then env
-    auto *grants = reinterpret_cast<CapabilityGrant *>(spawn_buffer);
     size_t grant_count = 0;
     for (int fd = 3; fd < MAX_CHILD_FDS; fd++) {
         if (!child_fds[fd].set)
@@ -339,21 +352,28 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
         const size_t kind = view.pipeline_input ? FD_PIPELINE_INPUT
                           : view.pipeline_output ? FD_PIPELINE_OUTPUT
                           : FD_PLAIN;
-        if ((grant_count + 1) * sizeof(CapabilityGrant) > SPAWN_BUFFER) {
-            release();
-            return E2BIG;
-        }
         grants[grant_count++] = {view.handle, fd_rights(view), AccessRights(0), CAP_FD_BASE + (kind << 12) + fd};
     }
 
-    char *args = spawn_buffer + grant_count * sizeof(CapabilityGrant);
-    const size_t room = SPAWN_BUFFER - grant_count * sizeof(CapabilityGrant);
-    size_t args_len = 0, env_len = 0;
-    if ((error = pack(argv, args, room, &args_len)) || (error = pack(envp, args + args_len, room - args_len, &env_len))) {
-        release();
-        return error;
-    }
+    // children can spawn too: execve is a spawn here, and a child can never
+    // reach anything we can't
+    grants[grant_count++] = {procman, AccessRights::CREATE, AccessRights(0), CAP_SPAWN};
 
+    // like Linux, every string's pointer counts against the limit too
+    size_t argc, envc;
+    const size_t args_len = measure(argv, &argc);
+    const size_t env_len = measure(envp, &envc);
+    if (args_len + env_len + (argc + envc) * sizeof(char *) > SPAWN_ARGS_MAX) {
+        release();
+        return E2BIG;
+    }
+    // args then env, in one allocation (+1 so it is never empty)
+    strings = static_cast<char *>(malloc(args_len + env_len + 1));
+    if (!strings) {
+        release();
+        return ENOMEM;
+    }
+    pack(envp, pack(argv, strings));
     char interpreter_path[256];
     if ((error = find_executable(path, search, &image)) ||
         (error = interpreter_of(image, interpreter_path, sizeof interpreter_path)) ||
@@ -387,9 +407,9 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
     spawn.credentials.tag = SpawnCredentials::Tag::SpawnCredentials_Inherit;
     spawn.capabilities_ptr = reinterpret_cast<uintptr_t>(grants);
     spawn.capabilities_len = grant_count;
-    spawn.args_buffer_ptr = reinterpret_cast<uintptr_t>(args);
+    spawn.args_buffer_ptr = reinterpret_cast<uintptr_t>(strings);
     spawn.args_buffer_len = args_len;
-    spawn.env_buffer_ptr = reinterpret_cast<uintptr_t>(args + args_len);
+    spawn.env_buffer_ptr = reinterpret_cast<uintptr_t>(strings + args_len);
     spawn.env_buffer_len = env_len;
     spawn.start_suspended = false;
     spawn.has_descendant_grants = true;
@@ -522,6 +542,11 @@ int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *cons
     pid_t pid;
     if (int error = spawn_native(&pid, path, nullptr, nullptr, argv, envp, false))
         return error;
+
+    // The new program holds its own copies of what it inherited. Drop ours, so close-on-exec
+    // fds really close and readers of our pipes see EOF when the program closes them.
+    for (size_t fd = 0; fd < g_fd_table.capacity; fd++)
+        close_fd_slot(static_cast<int>(fd));
 
     int status = 0;
     pid_t reaped;

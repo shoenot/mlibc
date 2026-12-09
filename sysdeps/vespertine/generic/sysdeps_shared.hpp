@@ -50,6 +50,7 @@ int resolve_parent(const char *path, HandleID start, AccessRights rights, Handle
 HandleID find_capability(CapabilityID capability);
 int create_socket_pair(HandleID *read_end, HandleID *write_end);
 int stat_handle(HandleID handle, struct stat *statbuf);
+int set_append(HandleID handle, bool enabled);
 int read_exact_handle(HandleID handle, void *buffer, size_t size, bool *eof);
 char *find_last_char(char *string, char character);
 int local_monotonic_ns(size_t *now);

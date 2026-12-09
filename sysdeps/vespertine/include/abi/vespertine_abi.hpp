@@ -53,6 +53,8 @@ constexpr static const size_t FD_PIPELINE_OUTPUT = 2;
 constexpr static const UserID SYSTEM_USER = 0;
 
 constexpr static const size_t PROC_NAME_LEN_MAX = 128;
+constexpr static const size_t SPAWN_ARGS_MAX = 2 * 1024 * 1024;
+constexpr static const size_t SPAWN_GRANTS_MAX = 1024;
 
 // Namespace bindings for ProcManOp::CreateNamespace. Each record is
 // [handle: u64 LE][kind: u8][rights: u8][path_len: u16 LE], then for TREE and SLOT a
@@ -127,6 +129,7 @@ enum class SysError : size_t {
     NotDirectory = 37,
     CrossDeviceLink = 38,
     TypeMismatch = 39,
+    TextBusy = 40,
     UnknownSyscall = 41,
     ThreadSpawnFail = 50,
 };
@@ -389,6 +392,7 @@ struct FileOp {
     FileOp_SubmitWriteAt,
     FileOp_ChangePermissions,
     FileOp_ChangeOwner,
+    FileOp_SetAppend,
   };
 
   struct FileOp_Read_Body {
@@ -447,6 +451,10 @@ struct FileOp {
     UserID new_;
   };
 
+  struct FileOp_SetAppend_Body {
+      uint8_t enabled;
+  };
+
   Tag tag;
   union {
     FileOp_Read_Body read;
@@ -459,6 +467,7 @@ struct FileOp {
     FileOp_SubmitWriteAt_Body submit_write_at;
     FileOp_ChangePermissions_Body change_permissions;
     FileOp_ChangeOwner_Body change_owner;
+    FileOp_SetAppend_Body set_append;
   };
 };
 
