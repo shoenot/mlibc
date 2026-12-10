@@ -408,6 +408,51 @@ bool pipeline_write(int fd, const void *buf, size_t count,
 
 #endif
 
+#ifndef MLIBC_BUILDING_RTLD
+
+// The parent's fd table while a vfork child runs. The saved copy holds its own reference
+// to every description, so the child closing an fd it inherited never closes the handle.
+static HandleID vfork_entries[STATIC_FD_BOOTSTRAP_CAP];
+static OpenDescription *vfork_descriptions[STATIC_FD_BOOTSTRAP_CAP];
+static int vfork_fd_flags[STATIC_FD_BOOTSTRAP_CAP];
+static size_t vfork_dir_offsets[STATIC_FD_BOOTSTRAP_CAP];
+
+void vfork_save_fds() {
+    // Held until vfork_restore_fds: other threads' fd changes wait for the parent, where
+    // they belong, instead of landing in the child's table and being thrown away.
+    fd_table_lock.lock();
+    __ensure(g_fd_table.capacity == STATIC_FD_BOOTSTRAP_CAP);
+
+    for (size_t fd = 0; fd < STATIC_FD_BOOTSTRAP_CAP; fd++) {
+        vfork_entries[fd] = g_fd_table.entries[fd];
+        vfork_descriptions[fd] = fd_descriptions[fd];
+        vfork_fd_flags[fd] = fd_flags[fd];
+        vfork_dir_offsets[fd] = g_fd_dir_offsets[fd];
+        if (fd_descriptions[fd])
+            ++fd_descriptions[fd]->refs;
+    }
+}
+
+void vfork_restore_fds() {
+    // Drops the child's references. Descriptions only the child opened close here; a
+    // spawned program holds its own copies of whatever it inherited.
+    for (size_t fd = 0; fd < STATIC_FD_BOOTSTRAP_CAP; fd++) {
+        if (fd_descriptions[fd])
+            close_fd_slot(static_cast<int>(fd));
+    }
+
+    for (size_t fd = 0; fd < STATIC_FD_BOOTSTRAP_CAP; fd++) {
+        g_fd_table.entries[fd] = vfork_entries[fd];
+        fd_descriptions[fd] = vfork_descriptions[fd];
+        fd_flags[fd] = vfork_fd_flags[fd];
+        g_fd_dir_offsets[fd] = vfork_dir_offsets[fd];
+    }
+
+    fd_table_lock.unlock();
+}
+
+#endif
+
 int close_fd_slot(int fd) {
 #ifndef MLIBC_BUILDING_RTLD
     ScopedLock table_guard{fd_table_lock};

@@ -67,6 +67,13 @@ constexpr static const uint8_t NAMESPACE_BINDING_SLOT = 3;
 // An empty synthetic directory. The handle must be 0 and the rights empty.
 constexpr static const uint8_t NAMESPACE_BINDING_DIRECTORY = 4;
 
+// Native process-control requests (vespertine_abi::ProcSignal).
+enum class ProcSignal : uint32_t { Kill = 1, Interrupt = 2, Terminate = 3 };
+
+constexpr uint32_t PROC_FAULT_PAGE = 1;
+constexpr uint32_t PROC_FAULT_GENERAL_PROTECTION = 2;
+constexpr uint32_t PROC_FAULT_INVALID_OPCODE = 3;
+
 struct CapabilityGrant {
     HandleID id;
     AccessRights rights;
@@ -165,7 +172,7 @@ struct FileStat {
 };
 
 enum class ProcState { Running, Terminating, Terminated, Suspended };
-enum class ProcTermReason { None, Exited, Terminated, Faulted, TerminatedBySignal };
+enum class ProcTermReason { None, Exited, Terminated, Faulted, TerminatedBySignal, Aborted };
 
 struct ProcInfo {
     uintptr_t pid;
@@ -520,6 +527,7 @@ struct ProcOp {
     ProcOp_SendSignal,
     ProcOp_ClaimNotifications,
     ProcOp_Exit,
+    ProcOp_Abort,
   };
 
   struct ProcOp_Terminate_Body {
@@ -562,7 +570,15 @@ struct ProcOp {
     uint32_t code;
   };
 
+  struct ProcOp_ClaimNotifications_Body {
+    uint64_t signals; 
+  };
+
   struct ProcOp_Exit_Body {
+    uint32_t code;
+  };
+
+  struct ProcOp_Abort_Body {
     uint32_t code;
   };
 
@@ -576,7 +592,9 @@ struct ProcOp {
     ProcOp_Unmap_Body unmap;
     ProcOp_Mprotect_Body mprotect;
     ProcOp_SendSignal_Body send_signal;
+    ProcOp_ClaimNotifications_Body claim_notifications;
     ProcOp_Exit_Body exit;
+    ProcOp_Abort_Body abort;
   };
 };
 
@@ -827,8 +845,20 @@ struct WaitOp {
   };
 };
 
-enum class NotificationOp {
-  NotificationOp_TakeNotification,
+struct NotificationOp {
+  enum class Tag {
+    NotificationOp_TakeNotification,
+    NotificationOp_SetMask,
+  };
+
+  struct NotificationOp_SetMask_Body {
+    uint64_t signals; // ProcSignalSet
+  };
+
+  Tag tag;
+  union {
+    NotificationOp_SetMask_Body set_mask;
+  };
 };
 
 struct IoQueueOp {
@@ -1101,6 +1131,12 @@ static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Exit) == 10);
 static_assert(offsetof(ProcOp, spawn_thread) == 8);
 static_assert(offsetof(ProcOp::ProcOp_SpawnThread_Body, priority) == 24);
 static_assert(offsetof(ProcOp::ProcOp_InsertHandle_Body, descendant_rights) == 9);
+static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_ClaimNotifications) == 9);
+static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Abort) == 11);
+static_assert(offsetof(ProcOp, claim_notifications) == 8);
+static_assert(static_cast<unsigned>(NotificationOp::Tag::NotificationOp_SetMask) == 1);
+static_assert(offsetof(NotificationOp, set_mask) == 8);
+static_assert(static_cast<unsigned>(ProcTermReason::Aborted) == 5);
 static_assert(static_cast<unsigned>(ThreadOp::ThreadOp_Join) == 1);
 
 static_assert(sizeof(ProcManOp) == 168);

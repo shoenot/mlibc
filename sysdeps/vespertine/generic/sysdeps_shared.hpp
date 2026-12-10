@@ -84,6 +84,24 @@ bool pipeline_write(int fd, const void *buf, size_t count,
                     ssize_t *bytes_written, int &error);
 bool pipeline_stat(int fd, struct stat *out);
 
+int signal_child(pid_t pid, const ProcSignal *kind);
+
+// vfork (sysdeps_vfork.cpp). The child runs on the parent's thread until it execs or
+// exits; these let the rest of the sysdeps tell the two apart.
+bool vfork_child_active();
+bool vfork_holds_cwd(HandleID handle);
+[[noreturn]] void vfork_child_exec(pid_t pid);
+[[noreturn]] void vfork_child_exit(int wait_status);
+
+// State saved before a vfork child runs and restored when it's done.
+void vfork_save_fds();
+void vfork_restore_fds();
+void vfork_save_signals();
+uint64_t vfork_restore_signals();
+void vfork_deliver_signals(uint64_t deferred);
+// A child that ended before it became a process; waitpid reports wait_status for it.
+pid_t record_finished_child(int wait_status);
+
 // What a spawn needs to pass an fd down to a child.
 struct FdView {
     HandleID handle;

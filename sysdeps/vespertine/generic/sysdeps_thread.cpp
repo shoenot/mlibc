@@ -4,6 +4,11 @@ namespace mlibc {
 
 void Sysdeps<Exit>::operator()(int status) {
     ensure_handles();
+#ifndef MLIBC_BUILDING_RTLD
+    // A vfork child's _exit ends the child, not the process it borrowed.
+    if (vfork_child_active())
+        vfork_child_exit((status & 0xff) << 8);
+#endif
     Invocation inv{};
     inv.tag = Invocation::Tag::Invocation_Proc;
     inv.proc._0.tag = ProcOp::Tag::ProcOp_Exit;

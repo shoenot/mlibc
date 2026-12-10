@@ -67,13 +67,20 @@ constexpr size_t MAX_PHDRS = 64;
 
 struct Child {
     pid_t pid;
+    // HANDLE_NONE for a vfork child that ended before it became a process
     HandleID handle;
+    // that child's wait status
+    int status;
 };
 
 // children not yet reaped by waitpid
 Child children[MAX_CHILDREN];
 size_t child_count;
 FutexLock children_lock;
+
+// pids for vfork children that never became processes, well clear of real ones
+constexpr pid_t FIRST_FINISHED_PID = 0x40000000;
+pid_t next_finished_pid = FIRST_FINISHED_PID;
 
 // spawn_native's working state is static, too big for small thread stacks
 FutexLock spawn_lock;
@@ -205,12 +212,32 @@ AccessRights fd_rights(const FdView &view) {
     }
 }
 
+// The POSIX view of a native termination record.
+int posix_signal_of(uint32_t kind) {
+    switch (static_cast<ProcSignal>(kind)) {
+    case ProcSignal::Interrupt: return SIGINT;
+    case ProcSignal::Terminate: return SIGTERM;
+    default: return SIGKILL;
+    }
+}
+
+int posix_signal_of_fault(uint32_t fault) {
+    return fault == PROC_FAULT_INVALID_OPCODE ? SIGILL : SIGSEGV;
+}
+
 int encode_status(const ProcInfo &info) {
     switch (info.term_reason) {
-    case ProcTermReason::Exited: return (info.term_code & 0xff) << 8;
-    case ProcTermReason::TerminatedBySignal: return info.term_code & 0x7f;
-    case ProcTermReason::Faulted: return SIGSEGV;
-    default: return SIGKILL;
+    case ProcTermReason::Exited:
+        return (info.term_code & 0xff) << 8;
+    case ProcTermReason::TerminatedBySignal:
+        return posix_signal_of(info.term_code);
+    case ProcTermReason::Aborted:
+        // mlibc aborts with the POSIX signal it died of; other runtimes pass 0.
+        return info.term_code > 0 && info.term_code < _NSIG ? info.term_code : SIGABRT;
+    case ProcTermReason::Faulted:
+        return posix_signal_of_fault(info.term_code);
+    default:
+        return SIGKILL;
     }
 }
 
@@ -440,7 +467,7 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
         sys_close(process);
         return EAGAIN;
     }
-    children[child_count++] = {static_cast<pid_t>(info.pid), process};
+    children[child_count++] = {static_cast<pid_t>(info.pid), process, 0};
     children_lock.unlock();
 
     *pid = static_cast<pid_t>(info.pid);
@@ -459,6 +486,44 @@ int spawn_native(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
 }
 
 } // namespace
+
+pid_t record_finished_child(int wait_status) {
+    children_lock.lock();
+    const pid_t pid = next_finished_pid++;
+    if (next_finished_pid <= 0)
+        next_finished_pid = FIRST_FINISHED_PID;
+    // with no room, nobody can wait for it; the vfork caller still gets a pid
+    if (child_count < MAX_CHILDREN)
+        children[child_count++] = {pid, HANDLE_NONE, wait_status};
+    children_lock.unlock();
+    return pid;
+}
+
+int signal_child(pid_t pid, const ProcSignal *kind) {
+    // Held across the invoke so waitpid can't close the handle underneath us.
+    children_lock.lock();
+    bool found = false;
+    HandleID handle = HANDLE_NONE;
+    for (size_t i = 0; i < child_count; i++) {
+        if (children[i].pid == pid) {
+            found = true;
+            handle = children[i].handle;
+            break;
+        }
+    }
+
+    // a child that has already ended accepts signals and ignores them, like a zombie
+    int error = found ? 0 : ESRCH;
+    if (handle != HANDLE_NONE && kind) {
+        Invocation inv{};
+        inv.tag = Invocation::Tag::Invocation_Proc;
+        inv.proc._0.tag = ProcOp::Tag::ProcOp_SendSignal;
+        inv.proc._0.send_signal.code = static_cast<uint32_t>(*kind);
+        error = map_error(sys_invoke(handle, &inv).error);
+    }
+    children_lock.unlock();
+    return error;
+}
 
 int Sysdeps<PosixSpawn>::operator()(pid_t *pid, const char *path, const posix_spawn_file_actions_t *file_actions,
                                     const posix_spawnattr_t *attrs, char *const argv[], char *const envp[],
@@ -487,6 +552,16 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
     for (size_t i = 0; i < child_count; i++) {
         if (pid > 0 && children[i].pid != pid)
             continue;
+        if (children[i].handle == HANDLE_NONE) {
+            // a vfork child that never became a process has already ended
+            const Child finished = children[i];
+            children[i] = children[--child_count];
+            children_lock.unlock();
+            if (status)
+                *status = finished.status;
+            *ret_pid = finished.pid;
+            return 0;
+        }
         items[count++] = {children[i].handle, Signal(Signal::TERMINATED), Signal(0)};
     }
     children_lock.unlock();
@@ -538,10 +613,15 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
 // There is no image replacement. The new program runs as a child with our fds, and we
 // stand in for it until it exits, then exit with its status. A failure to start it
 // returns here like a failed execve, with nothing changed.
+//
+// A vfork child's execve is a spawn from the child's fd table. The parent then returns
+// from vfork with the new program's pid.
 int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *const envp[]) {
     pid_t pid;
     if (int error = spawn_native(&pid, path, nullptr, nullptr, argv, envp, false))
         return error;
+    if (vfork_child_active())
+        vfork_child_exec(pid);
 
     // The new program holds its own copies of what it inherited. Drop ours, so close-on-exec
     // fds really close and readers of our pipes see EOF when the program closes them.

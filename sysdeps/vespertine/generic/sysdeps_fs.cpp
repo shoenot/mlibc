@@ -785,7 +785,12 @@ int Sysdeps<Chdir>::operator()(const char *path) {
         return map_error(result.error);
     HandleID next = result.value;
 
-    if (g_cwd_handle != VESPERTINE_HANDLE_CWD)
+    bool keep = g_cwd_handle == VESPERTINE_HANDLE_CWD;
+#ifndef MLIBC_BUILDING_RTLD
+    // a vfork child leaving the parent's cwd mustn't close it
+    keep = keep || vfork_holds_cwd(g_cwd_handle);
+#endif
+    if (!keep)
         ::sys_close(g_cwd_handle);
     g_cwd_handle = next;
     return 0;

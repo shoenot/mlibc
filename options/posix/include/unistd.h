@@ -327,7 +327,7 @@ pid_t _Fork(void);
 
 /* functions removed in Issue 7 */
 #if defined(_DEFAULT_SOURCE) || (defined(__MLIBC_XOPEN) && __MLIBC_XOPEN < 700)
-pid_t vfork(void);
+__attribute__((__returns_twice__)) pid_t vfork(void);
 
 typedef __mlibc_uint32 useconds_t;
 
