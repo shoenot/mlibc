@@ -2572,6 +2572,7 @@ int Sysdeps<Readlinkat>::operator()(int dirfd, const char *path, void *data, siz
 
 	managarm::posix::ReadlinkAtRequest<SysdepsAllocator> req(getSysdepsAllocator());
 	req.set_fd(dirfd);
+	req.set_size(max_size);
 	req.set_path(frg::string<SysdepsAllocator>(getSysdepsAllocator(), path));
 
 	auto [offer, send_head, send_tail, recv_resp, recv_data] = exchangeMsgsSync(
@@ -2622,7 +2623,7 @@ int Sysdeps<Rmdir>::operator()(const char *path) {
 	return 0;
 }
 
-int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
+int Sysdeps<Ftruncate>::operator()(int fd, off_t size) {
 	SignalGuard sguard;
 
 	auto handle = getHandleForFd(fd);
@@ -2650,7 +2651,7 @@ int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
 	return 0;
 }
 
-int Sysdeps<Fallocate>::operator()(int fd, off_t offset, size_t size) {
+int Sysdeps<Fallocate>::operator()(int fd, off_t offset, off_t size) {
 	SignalGuard sguard;
 
 	auto handle = getHandleForFd(fd);
@@ -3080,9 +3081,8 @@ int Sysdeps<SetRlimit>::operator()(int resource, const struct rlimit *limit) {
 int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
 	switch (resource) {
 		case RLIMIT_NOFILE:
-			/* TODO: change this once we support more than 512 */
-			limit->rlim_cur = 512;
-			limit->rlim_max = 512;
+			limit->rlim_cur = getFileTableSize();
+			limit->rlim_max = getFileTableSize();
 			return 0;
 		default:
 			return EINVAL;

@@ -22,7 +22,7 @@
 // --------------------------------------------------------
 
 HelHandle posixLane;
-HelHandle *fileTable;
+posix::FdSlot *fileTable;
 
 extern "C" [[gnu::visibility("hidden")]] void abort() {
 	mlibc::panicLogger() << "rtld: abort() called" << frg::endlog;
@@ -322,12 +322,20 @@ int Sysdeps<TpSet>::operator()(void *pointer) {
 }
 
 int Sysdeps<Open>::operator()(const char *path, int flags, mode_t mode, int *fd) {
+	uint32_t proto_flags = 0;
+	if ((flags & O_ACCMODE) == O_RDONLY)
+		proto_flags |= managarm::posix::OpenFlags::OF_RDONLY;
+	else if ((flags & O_ACCMODE) == O_WRONLY)
+		proto_flags |= managarm::posix::OpenFlags::OF_WRONLY;
+	else if ((flags & O_ACCMODE) == O_RDWR)
+		proto_flags |= managarm::posix::OpenFlags::OF_RDWR;
+
 	cacheFileTable();
 	HelAction actions[4];
 
 	managarm::posix::OpenAtRequest<LdsoAllocator> req(getLdsoAllocator());
 	req.set_fd(AT_FDCWD);
-	req.set_flags(flags);
+	req.set_flags(proto_flags);
 	req.set_mode(mode);
 	req.set_path(frg::string<LdsoAllocator>(getLdsoAllocator(), path));
 
@@ -514,7 +522,7 @@ int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *new_offse
 	__ensure(whence == SEEK_SET);
 
 	cacheFileTable();
-	auto lane = fileTable[fd];
+	auto lane = __atomic_load_n(&fileTable[fd].handle, __ATOMIC_RELAXED);
 	HelAction actions[3];
 
 	managarm::fs::CntRequest<LdsoAllocator> req(getLdsoAllocator());
@@ -560,7 +568,7 @@ int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *new_offse
 
 int Sysdeps<Read>::operator()(int fd, void *data, size_t length, ssize_t *bytes_read) {
 	cacheFileTable();
-	auto lane = fileTable[fd];
+	auto lane = __atomic_load_n(&fileTable[fd].handle, __ATOMIC_RELAXED);
 	HelAction actions[5];
 
 	managarm::fs::ReadRequest<LdsoAllocator> req(getLdsoAllocator());

@@ -26,6 +26,7 @@
 
 #if __MLIBC_POSIX_OPTION
 #include <pthread.h>
+#include <spawn.h>
 #endif // __MLIBC_POSIX_OPTION
 
 extern "C" int __cxa_atexit(void (*function)(void *), void *argument, void *dso_tag);
@@ -248,8 +249,78 @@ void quick_exit(int status) {
 extern char **environ;
 
 int system(const char *command) {
-	int status = -1;
-	pid_t child;
+#if __MLIBC_POSIX_OPTION
+        // ports without fork() that implement posix_spawn() natively run the shell through it
+        // ports with fork(), or with neither, take the path below unchanged
+        if constexpr (!mlibc::IsImplemented<Fork> && mlibc::IsImplemented<PosixSpawn>) {
+                MLIBC_CHECK_OR_ENOSYS(mlibc::IsImplemented<Waitpid> && mlibc::IsImplemented<Sigprocmask>
+                    && mlibc::IsImplemented<Sigaction>, -1);
+
+                if (!command) {
+                    return 1;
+                }
+
+                // save the caller's current state and then ignore SIGINT/SIGQUIT and
+                // block SIGCHLD to protect it while the command runs
+                struct sigaction new_sa, old_int, old_quit;
+                sigset_t new_mask, old_mask;
+
+                new_sa.sa_handler = SIG_IGN;
+                new_sa.sa_flags = 0;
+                sigemptyset(&new_sa.sa_mask);
+                mlibc::sysdep_or_panic<Sigaction>(SIGINT, &new_sa, &old_int);
+                mlibc::sysdep_or_panic<Sigaction>(SIGQUIT, &new_sa, &old_quit);
+
+                sigemptyset(&new_mask);
+                sigaddset(&new_mask, SIGCHLD);
+                mlibc::sysdep_or_panic<Sigprocmask>(SIG_BLOCK, &new_mask, &old_mask);
+
+                // build the child's state: use the caller's original mask, and
+                // SIGINT and SIGQUIT go back to defaults unless the caller was already ignoring them
+                sigset_t defaults;
+                sigemptyset(&defaults);
+                if (old_int.sa_handler != SIG_IGN)
+                    sigaddset(&defaults, SIGINT);
+                if (old_quit.sa_handler != SIG_IGN)
+                    sigaddset(&defaults, SIGQUIT);
+
+                posix_spawnattr_t attr;
+                posix_spawnattr_init(&attr);
+                posix_spawnattr_setsigmask(&attr, &old_mask);
+                posix_spawnattr_setsigdefault(&attr, &defaults);
+                posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+
+                const char *args[] = {
+                    "sh", "-c", "--", command, nullptr
+                };
+
+                int status = -1;
+                pid_t child;
+                // start shell and wait for it to exit
+                if (int e = posix_spawn(&child, "/bin/sh", nullptr, &attr, const_cast<char **>(args), environ)) {
+                    errno = e;
+                } else {
+                    pid_t unused;
+                    while ((e = mlibc::sysdep_or_panic<Waitpid>(child, &status, 0, nullptr, &unused)) == EINTR)
+                            ;
+                    if (e) {
+                        errno = e;
+                        status = -1;
+                    }
+                }
+                posix_spawnattr_destroy(&attr);
+
+                // restore the caller's old state and return
+                mlibc::sysdep_or_panic<Sigaction>(SIGINT, &old_int, nullptr);
+                mlibc::sysdep_or_panic<Sigaction>(SIGQUIT, &old_quit, nullptr);
+                mlibc::sysdep_or_panic<Sigprocmask>(SIG_SETMASK, &old_mask, nullptr);
+
+                return status;
+        }
+#endif // __MLIBC_POSIX_OPTION
+
+    int status = -1;
+    pid_t child;
 
 	MLIBC_CHECK_OR_ENOSYS(mlibc::IsImplemented<Fork> && mlibc::IsImplemented<Waitpid> &&
 			mlibc::IsImplemented<Execve> && mlibc::IsImplemented<Sigprocmask> && mlibc::IsImplemented<Sigaction>, -1);
