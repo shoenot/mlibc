@@ -873,9 +873,11 @@ int Sysdeps<Fdatasync>::operator()(int fd) {
     return Sysdeps<Fsync>()(fd);
 }
 
-int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
+int Sysdeps<Ftruncate>::operator()(int fd, off_t size) {
     if (fd < 0 || static_cast<size_t>(fd) >= g_fd_table.capacity)
         return EBADF;
+    if (size < 0)
+        return EINVAL;
 
     HandleID handle = g_fd_table.entries[fd];
     if (handle == 0)
