@@ -4,6 +4,7 @@ const ProcessInitPackage *g_init_pkg = nullptr;
 
 HandleID g_root_handle = VESPERTINE_HANDLE_ROOT;
 HandleID g_cwd_handle = VESPERTINE_HANDLE_CWD;
+mode_t g_umask = 022;
 HandleID g_self_handle = VESPERTINE_HANDLE_SELF;
 HandleID g_sink_handle = VESPERTINE_HANDLE_SINK;
 HandleID g_report_handle = HANDLE_NONE;
@@ -110,7 +111,7 @@ void ensure_handles() {
                     continue;
 #ifndef MLIBC_BUILDING_RTLD
                 struct stat st{};
-                if (!stat_handle(channel.handle, &st) && S_ISREG(st.st_mode))
+                if (!stat_handle(channel.handle, &st) && is_plain_file(st))
                     continue;
                 if (channel.fd == STDIN_FILENO)
                     mark_pipeline_input(channel.fd);

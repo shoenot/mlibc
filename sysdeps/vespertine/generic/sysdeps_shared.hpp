@@ -26,6 +26,9 @@ struct FdTable {
 extern const ProcessInitPackage *g_init_pkg;
 extern HandleID g_root_handle;
 extern HandleID g_cwd_handle;
+// The process's umask. The kernel has no umask: mlibc applies it to the mode
+// label it sets on files it creates, and passes it to new images.
+extern mode_t g_umask;
 extern HandleID g_self_handle;
 extern HandleID g_sink_handle;
 extern HandleID g_report_handle;
@@ -37,6 +40,12 @@ extern size_t *g_fd_dir_offsets;
 int map_error(SysError err);
 
 namespace mlibc {
+
+// An fd that reads and writes the object directly, at a cursor: a regular file or a
+// device. Anything else at fds 0-2 is a packet pipeline, and spawn can't pass it on.
+inline bool is_plain_file(const struct stat &st) {
+    return S_ISREG(st.st_mode) || S_ISCHR(st.st_mode);
+}
 
 void ensure_handles();
 int attach_owned_fd(int fd, HandleID handle, int flags);
@@ -93,11 +102,16 @@ bool vfork_holds_cwd(HandleID handle);
 [[noreturn]] void vfork_child_exec(pid_t pid);
 [[noreturn]] void vfork_child_exit(int wait_status);
 
-// State saved before a vfork child runs and restored when it's done.
-void vfork_save_fds();
-void vfork_restore_fds();
-void vfork_save_signals();
-uint64_t vfork_restore_signals();
+// vfork children may nest, on the thread that runs the outermost one, this deep.
+constexpr size_t VFORK_DEPTH_MAX = 4;
+
+// State saved before a vfork child runs and restored when it's done. level is the
+// child's nesting depth less one: 0 saves the process's own state.
+void vfork_save_fds(size_t level);
+void vfork_restore_fds(size_t level);
+void vfork_save_signals(size_t level);
+// Signals that arrived for the process while its children ran; only level 0 reports them.
+uint64_t vfork_restore_signals(size_t level);
 void vfork_deliver_signals(uint64_t deferred);
 // A child that ended before it became a process; waitpid reports wait_status for it.
 pid_t record_finished_child(int wait_status);
@@ -111,6 +125,44 @@ struct FdView {
     bool pipeline_output;
 };
 bool describe_fd(int fd, FdView *out);
+// true while any thread runs a vfork child
+bool vfork_in_progress();
+
+// POSIX state the kernel has no notion of, passed to a new image as the opaque startup blob
+// of Spawn and Execute. Signal sets are POSIX: bit (sig - 1).
+constexpr uint32_t POSIX_STARTUP_MAGIC = 0x7853506d; // "mPSx"
+constexpr uint32_t POSIX_STARTUP_VERSION = 2;
+constexpr size_t POSIX_STARTUP_FINISHED_MAX = 64;
+
+struct PosixStartup {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t blocked;
+    uint64_t ignored;
+    uint64_t pending;
+    // pid of the process that waits for this one: the spawner, kept across exec
+    int32_t parent;
+    // the umask, inherited across spawn and exec
+    uint32_t umask;
+    // vfork children that never became processes, still waiting for waitpid
+    uint32_t finished_count;
+    struct {
+        int32_t pid;
+        int32_t status;
+    } finished[POSIX_STARTUP_FINISHED_MAX];
+};
+static_assert(sizeof(PosixStartup) <= STARTUP_MAX);
+
+// The calling image's signal state as a new image inherits it: dispositions other than
+// SIG_IGN become SIG_DFL. mask replaces the blocked set and reset lists signals to return to
+// SIG_DFL, for posix_spawn's SETSIGMASK and SETSIGDEF; either may be null.
+void capture_startup_signals(PosixStartup *out, const sigset_t *mask, const sigset_t *reset);
+// The native set a new image with these signals must catch from its first instruction.
+uint64_t startup_native_caught(const PosixStartup &startup);
+// Installs inherited signal state, and adopts the receiver Execute claimed for us.
+void restore_startup_signals(const PosixStartup *startup, HandleID receiver);
+// Called once before main: restores what the previous image or the spawner handed over.
+void restore_startup_state();
 #endif
 
 } // namespace mlibc

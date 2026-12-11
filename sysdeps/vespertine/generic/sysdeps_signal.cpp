@@ -72,12 +72,13 @@ uint64_t g_pending;
 HandleID g_receiver = HANDLE_NONE;
 uint64_t g_native_caught;
 
-// While a vfork child runs on g_vfork_owner's thread, the tables above are the child's and
-// these hold the parent's. Signals that arrive for the parent wait in g_vfork_deferred.
+// While vfork children run on g_vfork_owner's thread, the tables above are the innermost
+// child's and these hold each parent's, by nesting level. Signals that arrive for the
+// process wait in g_vfork_deferred until the outermost child is done.
 unsigned int g_vfork_owner;
-struct sigaction g_parent_actions[MAX_SIGNAL + 1];
-uint64_t g_parent_blocked;
-uint64_t g_parent_pending;
+struct sigaction g_parent_actions[VFORK_DEPTH_MAX][MAX_SIGNAL + 1];
+uint64_t g_parent_blocked[VFORK_DEPTH_MAX];
+uint64_t g_parent_pending[VFORK_DEPTH_MAX];
 uint64_t g_vfork_deferred;
 
 bool is_default(const struct sigaction &action) { return action.sa_handler == SIG_DFL; }
@@ -142,16 +143,9 @@ void *signal_thread(void *arg) {
     }
 }
 
-int start_receiver_locked(uint64_t native) {
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_Proc;
-    inv.proc._0.tag = ProcOp::Tag::ProcOp_ClaimNotifications;
-    inv.proc._0.claim_notifications.signals = native;
-    SyscallResult claim = sys_invoke(g_self_handle, &inv);
-    if (claim.error != SysError::Success)
-        return map_error(claim.error);
-    auto receiver = static_cast<HandleID>(claim.value);
-
+// Starts the thread that delivers what receiver collects. On failure the receiver is closed,
+// which releases the claim.
+int start_signal_thread_locked(HandleID receiver) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 256 * 1024);
@@ -168,6 +162,25 @@ int start_receiver_locked(uint64_t native) {
     return 0;
 }
 
+int start_receiver_locked(uint64_t native) {
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_Proc;
+    inv.proc._0.tag = ProcOp::Tag::ProcOp_ClaimNotifications;
+    inv.proc._0.claim_notifications.signals = native;
+    SyscallResult claim = sys_invoke(g_self_handle, &inv);
+    if (claim.error != SysError::Success)
+        return map_error(claim.error);
+    return start_signal_thread_locked(static_cast<HandleID>(claim.value));
+}
+
+int set_native_mask(HandleID receiver, uint64_t native) {
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_Notification;
+    inv.notification._0.tag = NotificationOp::Tag::NotificationOp_SetMask;
+    inv.notification._0.set_mask.signals = native;
+    return map_error(sys_invoke(receiver, &inv).error);
+}
+
 // Takes a POSIX set; tells the kernel which native requests to hand us.
 int sync_native_locked(uint64_t posix) {
     // The claim is the parent's. A vfork child's dispositions never reach the kernel.
@@ -181,13 +194,8 @@ int sync_native_locked(uint64_t posix) {
     if (g_receiver == HANDLE_NONE) {
         if (int error = start_receiver_locked(native))
             return error;
-    } else {
-        Invocation inv{};
-        inv.tag = Invocation::Tag::Invocation_Notification;
-        inv.notification._0.tag = NotificationOp::Tag::NotificationOp_SetMask;
-        inv.notification._0.set_mask.signals = native;
-        if (int error = map_error(sys_invoke(g_receiver, &inv).error))
-            return error;
+    } else if (int error = set_native_mask(g_receiver, native)) {
+        return error;
     }
 
     g_native_caught = native;
@@ -306,24 +314,29 @@ int signal_self(int sig) {
 } // namespace
 
 // A vfork child starts with the parent's dispositions and mask but nothing pending.
-void vfork_save_signals() {
+void vfork_save_signals(size_t level) {
     frg::unique_lock<FutexLock> guard{g_lock};
     for (int sig = 0; sig <= MAX_SIGNAL; sig++)
-        g_parent_actions[sig] = g_actions[sig];
-    g_parent_blocked = g_blocked;
-    g_parent_pending = g_pending;
+        g_parent_actions[level][sig] = g_actions[sig];
+    g_parent_blocked[level] = g_blocked;
+    g_parent_pending[level] = g_pending;
     g_pending = 0;
-    g_vfork_deferred = 0;
-    g_vfork_owner = this_tid();
+    if (level == 0) {
+        g_vfork_deferred = 0;
+        g_vfork_owner = this_tid();
+    }
 }
 
 // Returns the signals that arrived for the parent while the child ran.
-uint64_t vfork_restore_signals() {
+uint64_t vfork_restore_signals(size_t level) {
     frg::unique_lock<FutexLock> guard{g_lock};
     for (int sig = 0; sig <= MAX_SIGNAL; sig++)
-        g_actions[sig] = g_parent_actions[sig];
-    g_blocked = g_parent_blocked;
-    g_pending = g_parent_pending;
+        g_actions[sig] = g_parent_actions[level][sig];
+    g_blocked = g_parent_blocked[level];
+    g_pending = g_parent_pending[level];
+    // back in an outer vfork child: the process's signals keep waiting
+    if (level)
+        return 0;
     g_vfork_owner = 0;
     uint64_t deferred = g_vfork_deferred;
     g_vfork_deferred = 0;
@@ -332,6 +345,53 @@ uint64_t vfork_restore_signals() {
 
 void vfork_deliver_signals(uint64_t deferred) {
     deliver(deferred);
+}
+
+void capture_startup_signals(PosixStartup *out, const sigset_t *mask, const sigset_t *reset) {
+    const uint64_t reset_bits = reset ? from_sigset(reset) : 0;
+    frg::unique_lock<FutexLock> guard{g_lock};
+    uint64_t ignored = 0;
+    for (int sig = 1; sig <= MAX_SIGNAL; sig++)
+        if (g_actions[sig].sa_handler == SIG_IGN)
+            ignored |= bit(sig);
+    out->blocked = mask ? from_sigset(mask) : g_blocked;
+    out->ignored = ignored & ~reset_bits & ~UNCATCHABLE;
+    out->pending = g_pending;
+}
+
+uint64_t startup_native_caught(const PosixStartup &startup) {
+    // what wanted_locked() will be in the new image: handlers are gone, so blocked and ignored
+    return to_native((startup.blocked | startup.ignored) & ~UNCATCHABLE);
+}
+
+void restore_startup_signals(const PosixStartup *startup, HandleID receiver) {
+    frg::unique_lock<FutexLock> guard{g_lock};
+    if (startup) {
+        for (int sig = 1; sig <= MAX_SIGNAL; sig++) {
+            if (startup->ignored & bit(sig) & ~UNCATCHABLE) {
+                g_actions[sig] = {};
+                g_actions[sig].sa_handler = SIG_IGN;
+            }
+        }
+        g_blocked = startup->blocked & ~UNCATCHABLE;
+        g_pending = startup->pending & g_blocked;
+    }
+
+    const uint64_t native = to_native(wanted_locked());
+    if (receiver == HANDLE_NONE) {
+        // spawned, or nothing was caught across the exec: claim now if anything needs it
+        sync_native_locked(wanted_locked());
+        return;
+    }
+
+    // Execute claimed these before our first instruction; take over its receiver.
+    if (!native || set_native_mask(receiver, native)) {
+        sys_close(receiver); // nothing to catch, or no way to: release the claim
+        return;
+    }
+    if (start_signal_thread_locked(receiver))
+        return; // it released the claim
+    g_native_caught = native;
 }
 
 int Sysdeps<Sigaction>::operator()(int sig, const struct sigaction *action, struct sigaction *old_action) {

@@ -13,6 +13,8 @@ extern "C" void __mlibc_entry(uintptr_t *stack) {
     entryStack = stack;
     mlibc::ensure_handles();
     __dlapi_enter(stack);
+    // after the runtime is up, since it may start the signal thread
+    mlibc::restore_startup_state();
 
     int argc = static_cast<int>(stack[0]);
     auto **argv = reinterpret_cast<char **>(stack + 1);

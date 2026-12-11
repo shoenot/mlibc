@@ -34,11 +34,24 @@ static int path_start(int dirfd, const char *path, HandleID *start) {
     return S_ISDIR(st.st_mode) ? 0 : ENOTDIR;
 }
 
-static int resolve_open_file(const char *path, AccessRights rights, HandleID *handle) {
-    int error = resolve_path(path, rights | AccessRights::MUTATE, handle);
-    if (error == EACCES)
-        return resolve_path(path, rights, handle);
-    return error;
+static int open_path(const char *path, AccessRights rights, AccessRights optional, bool directory_ok, HandleID *handle) {
+    const uint8_t accept = directory_ok ? ACCEPT_ANY : static_cast<uint8_t>(ACCEPT_ANY & ~ACCEPT_DIRECTORY);
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_Directory;
+    inv.directory._0.tag = DirectoryOp::Tag::DirectoryOp_OpenAny;
+    inv.directory._0.open_any = {
+        g_cwd_handle, reinterpret_cast<uintptr_t>(path), strlen(path), accept,
+        rights, optional,
+        AccessRights::LIST | AccessRights::TRAVERSE, AccessRights(0),
+    };
+    SyscallResult result = ::sys_invoke(g_root_handle, &inv);
+    // no descendant rights are asked for on objects, so the mask is the only TypeMismatch left
+    if (result.error == SysError::TypeMismatch && !directory_ok)
+        return EISDIR;
+    if (result.error != SysError::Success)
+        return map_error(result.error);
+    *handle = result.value;
+    return 0;
 }
 
 // Creates and removals go through the namespace by path rather than through a parent
@@ -466,12 +479,22 @@ int Sysdeps<Close>::operator()(int fd) {
     return close_fd_slot(fd);
 }
 
+// Mode bits are a label for POSIX tools; nothing enforces them. A new file gets the
+// requested mode less the umask, as far as the label can hold it (owner and other).
+// Best effort: setting it needs MUTATE on the new handle, which the parent may not grant.
+static void label_created(HandleID handle, mode_t mode) {
+    Invocation invocation{};
+    invocation.tag = Invocation::Tag::Invocation_File;
+    invocation.file._0.tag = FileOp::Tag::FileOp_ChangePermissions;
+    invocation.file._0.change_permissions.new_ = static_cast<uint16_t>(mode & ~g_umask & 0707);
+    (void)::sys_invoke(handle, &invocation);
+}
+
 int Sysdeps<Open>::operator()(
         const char *path,
         int flags,
         unsigned int mode,
         int *fd) {
-    (void)mode;
     ensure_handles();
     
     if (!path || !*path || !fd)
@@ -485,29 +508,28 @@ int Sysdeps<Open>::operator()(
     
     memcpy(local_path, path, length + 1);
     
-    AccessRights requested_rights = AccessRights::READ;
-    switch (flags & O_ACCMODE) {
-        case O_WRONLY:
-            requested_rights = AccessRights::WRITE;
-            break;
-        case O_RDWR:
-            requested_rights = AccessRights::READ | AccessRights::WRITE;
-            break;
-    }
-    if (flags & O_DIRECTORY)
-        requested_rights = AccessRights::LIST | AccessRights::TRAVERSE;
-
     HandleID file_handle;
     int resolve_error;
-    if (!(flags & O_DIRECTORY) && (flags & O_ACCMODE) == O_RDONLY) {
-        // Preserve execute authority for private mappings of executable files.
-        resolve_error = resolve_open_file(local_path, requested_rights | AccessRights::EXECUTE, &file_handle);
-        if (resolve_error == EACCES)
-            resolve_error = resolve_open_file(local_path, requested_rights, &file_handle);
+    if (flags & O_DIRECTORY) {
+        resolve_error = resolve_path(local_path, AccessRights::LIST | AccessRights::TRAVERSE, &file_handle);
     } else {
-        resolve_error = flags & O_DIRECTORY
-            ? resolve_path(local_path, requested_rights, &file_handle)
-            : resolve_open_file(local_path, requested_rights, &file_handle);
+        const int access = flags & O_ACCMODE;
+        AccessRights required = AccessRights::READ;
+        if (access == O_WRONLY)
+            required = AccessRights::WRITE;
+        else if (access == O_RDWR)
+            required = AccessRights::READ | AccessRights::WRITE;
+
+        // execute lets a read-only fd back a private executable mapping; mutate lets
+        // fchmod and fchown work through the fd. granted only where the caller has them
+        AccessRights optional = AccessRights::MUTATE;
+        if (access == O_RDONLY)
+            optional = optional | AccessRights::EXECUTE;
+
+        // read-only, a directory is a directory fd (fchdir, fdopendir, openat).
+        // for writing, creating or truncating it's EISDIR
+        const bool directory_ok = access == O_RDONLY && !(flags & (O_CREAT | O_TRUNC));
+        resolve_error = open_path(local_path, required, optional, directory_ok, &file_handle);
     }
     
     if (!resolve_error) {
@@ -522,17 +544,18 @@ int Sysdeps<Open>::operator()(
 
         if (!(flags & O_CREAT))
             return ENOENT;
-    
+
         int e = edit_path(g_cwd_handle, path, PathEdit::CreateFile, &file_handle);
         if (e)
             return e;
+        label_created(file_handle, mode);
     }
 
 
     if (flags & O_NONBLOCK) {
         struct stat st{};
         const int error = stat_handle(file_handle, &st);
-        if (error || !S_ISREG(st.st_mode)) {
+        if (error || !mlibc::is_plain_file(st)) {
             ::sys_close(file_handle);
             return error ? error : ENOTSUP;
         }
@@ -575,7 +598,7 @@ int Sysdeps<Mkdir>::operator()(const char *path, mode_t mode) {
 }
 
 int Sysdeps<Mkdirat>::operator()(int dirfd, const char *path, mode_t mode) {
-    // The kernel supplies the directory creation mode.
+    // dirs keep the filesystem's default label, vespertine doesn't do modes
     (void)mode;
     ensure_handles();
 
@@ -767,18 +790,12 @@ int Sysdeps<Fchownat>::operator()(int dirfd, const char *path, uid_t owner, gid_
     return metadata_at(dirfd, path, flags, &op);
 }
 
-int Sysdeps<Chdir>::operator()(const char *path) {
-    ensure_handles();
-    if (!path)
-        return EFAULT;
-    if (!*path)
-        return ENOENT;
-
+static int change_cwd(HandleID start, const char *path) {
     Invocation inv{};
     inv.tag = Invocation::Tag::Invocation_Directory;
     inv.directory._0.tag = DirectoryOp::Tag::DirectoryOp_OpenDirectory;
     inv.directory._0.open_directory = {
-        g_cwd_handle, reinterpret_cast<uintptr_t>(path), strlen(path), AccessRights::TRAVERSE, AccessRights(0),
+        start, reinterpret_cast<uintptr_t>(path), strlen(path), AccessRights::TRAVERSE, AccessRights(0),
     };
     SyscallResult result = ::sys_invoke(g_root_handle, &inv);
     if (result.error != SysError::Success)
@@ -787,13 +804,36 @@ int Sysdeps<Chdir>::operator()(const char *path) {
 
     bool keep = g_cwd_handle == VESPERTINE_HANDLE_CWD;
 #ifndef MLIBC_BUILDING_RTLD
-    // a vfork child leaving the parent's cwd mustn't close it
     keep = keep || vfork_holds_cwd(g_cwd_handle);
 #endif
     if (!keep)
         ::sys_close(g_cwd_handle);
     g_cwd_handle = next;
     return 0;
+}
+
+int Sysdeps<Chdir>::operator()(const char *path) {
+    ensure_handles();
+    if (!path)
+        return EFAULT;
+    if (!*path)
+        return ENOENT;
+    return change_cwd(g_cwd_handle, path);
+}
+
+int Sysdeps<Fchdir>::operator()(int fd) {
+    ensure_handles();
+    HandleID dir;
+    if (int error = fd_handle(fd, &dir))
+        return error;
+    struct stat st{};
+    if (int error = stat_handle(dir, &st))
+        return error;
+    if (!S_ISDIR(st.st_mode))
+        return ENOTDIR;
+    // reopen through the namespace rather than share the fd's handle: closing the fd
+    // (fts does, right after) must not take the cwd with it
+    return change_cwd(dir, ".");
 }
 
 int Sysdeps<GetCwd>::operator()(char *buffer, size_t size) {
@@ -888,5 +928,15 @@ int Sysdeps<Access>::operator()(const char *path, int mode) {
     return result.error == SysError::Success ? 0 : map_error(result.error);
 }
 
+namespace {
+// no umask in vespertine. mode bits are dumb
+mode_t g_umask = 022;
+}
+
+int Sysdeps<Umask>::operator()(mode_t mode, mode_t *old) {
+    *old = g_umask;
+    g_umask = mode & 0777;
+    return 0;
+}
 
 } // namespace mlibc

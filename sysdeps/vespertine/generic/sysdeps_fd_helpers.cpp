@@ -410,30 +410,32 @@ bool pipeline_write(int fd, const void *buf, size_t count,
 
 #ifndef MLIBC_BUILDING_RTLD
 
-// The parent's fd table while a vfork child runs. The saved copy holds its own reference
+// Each vfork parent's fd table while its child runs. The saved copy holds its own reference
 // to every description, so the child closing an fd it inherited never closes the handle.
-static HandleID vfork_entries[STATIC_FD_BOOTSTRAP_CAP];
-static OpenDescription *vfork_descriptions[STATIC_FD_BOOTSTRAP_CAP];
-static int vfork_fd_flags[STATIC_FD_BOOTSTRAP_CAP];
-static size_t vfork_dir_offsets[STATIC_FD_BOOTSTRAP_CAP];
+static HandleID vfork_entries[VFORK_DEPTH_MAX][STATIC_FD_BOOTSTRAP_CAP];
+static OpenDescription *vfork_descriptions[VFORK_DEPTH_MAX][STATIC_FD_BOOTSTRAP_CAP];
+static int vfork_fd_flags[VFORK_DEPTH_MAX][STATIC_FD_BOOTSTRAP_CAP];
+static size_t vfork_dir_offsets[VFORK_DEPTH_MAX][STATIC_FD_BOOTSTRAP_CAP];
 
-void vfork_save_fds() {
+void vfork_save_fds(size_t level) {
     // Held until vfork_restore_fds: other threads' fd changes wait for the parent, where
-    // they belong, instead of landing in the child's table and being thrown away.
+    // they belong, instead of landing in the child's table and being thrown away. The
+    // lock is recursive, so a nested child takes it again.
     fd_table_lock.lock();
     __ensure(g_fd_table.capacity == STATIC_FD_BOOTSTRAP_CAP);
+    __ensure(level < VFORK_DEPTH_MAX);
 
     for (size_t fd = 0; fd < STATIC_FD_BOOTSTRAP_CAP; fd++) {
-        vfork_entries[fd] = g_fd_table.entries[fd];
-        vfork_descriptions[fd] = fd_descriptions[fd];
-        vfork_fd_flags[fd] = fd_flags[fd];
-        vfork_dir_offsets[fd] = g_fd_dir_offsets[fd];
+        vfork_entries[level][fd] = g_fd_table.entries[fd];
+        vfork_descriptions[level][fd] = fd_descriptions[fd];
+        vfork_fd_flags[level][fd] = fd_flags[fd];
+        vfork_dir_offsets[level][fd] = g_fd_dir_offsets[fd];
         if (fd_descriptions[fd])
             ++fd_descriptions[fd]->refs;
     }
 }
 
-void vfork_restore_fds() {
+void vfork_restore_fds(size_t level) {
     // Drops the child's references. Descriptions only the child opened close here; a
     // spawned program holds its own copies of whatever it inherited.
     for (size_t fd = 0; fd < STATIC_FD_BOOTSTRAP_CAP; fd++) {
@@ -442,10 +444,10 @@ void vfork_restore_fds() {
     }
 
     for (size_t fd = 0; fd < STATIC_FD_BOOTSTRAP_CAP; fd++) {
-        g_fd_table.entries[fd] = vfork_entries[fd];
-        fd_descriptions[fd] = vfork_descriptions[fd];
-        fd_flags[fd] = vfork_fd_flags[fd];
-        g_fd_dir_offsets[fd] = vfork_dir_offsets[fd];
+        g_fd_table.entries[fd] = vfork_entries[level][fd];
+        fd_descriptions[fd] = vfork_descriptions[level][fd];
+        fd_flags[fd] = vfork_fd_flags[level][fd];
+        g_fd_dir_offsets[fd] = vfork_dir_offsets[level][fd];
     }
 
     fd_table_lock.unlock();
@@ -577,7 +579,7 @@ int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result) {
                     int error = stat_handle(description.handle, &st);
                     if (error && error != ENOTSUP)
                         return error;
-                    if (error || !S_ISREG(st.st_mode))
+                    if (error || !is_plain_file(st))
                         return ENOTSUP;
                 }
 
@@ -685,6 +687,9 @@ int stat_handle(HandleID handle, struct stat *statbuf) {
                 break;
             case ObjectType::File:
                 statbuf->st_mode |= S_IFREG;
+                break;
+            case ObjectType::Device:
+                statbuf->st_mode |= S_IFCHR;
                 break;
             default:
                 break;

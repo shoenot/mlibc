@@ -54,6 +54,20 @@ gid_t Sysdeps<GetEgid>::operator()() {
 
 #ifndef MLIBC_BUILDING_RTLD
 
+namespace {
+
+// From the startup blob. 0 when we weren't started by mlibc (Dawn launches, for one).
+pid_t parent_pid;
+
+} // namespace
+
+pid_t Sysdeps<GetPpid>::operator()() {
+    // a vfork child's parent is the process it runs in
+    if (vfork_child_active())
+        return self_info().pid;
+    return parent_pid;
+}
+
 // Processes are created directly, never forked. A spawn needs CAP_SPAWN: a process
 // manager handle with CREATE only. The kernel attenuates everything the child gets
 // (view, cwd, fds) from handles we hold, and charges its memory to our pool.
@@ -92,9 +106,13 @@ struct ChildFd {
 
 ChildFd child_fds[MAX_CHILD_FDS];
 int opened_fds[MAX_CHILD_FDS];
-// one per inherited fd from 3 up, plus spawn
-CapabilityGrant grants[MAX_CHILD_FDS - 3 + 1];
-static_assert(sizeof grants / sizeof *grants <= SPAWN_GRANTS_MAX);
+// spawn: one per inherited fd from 3 up, plus spawn. execve adds our children and the
+// capabilities we were started with.
+CapabilityGrant grants[SPAWN_GRANTS_MAX];
+static_assert(MAX_CHILD_FDS - 3 + MAX_CHILDREN + 1 <= SPAWN_GRANTS_MAX);
+static_assert(MAX_CHILDREN <= POSIX_STARTUP_FINISHED_MAX);
+static_assert(CAP_CHILD_BASE + MAX_CHILDREN <= CAP_CHILD_END);
+PosixStartup startup_blob;
 unsigned char phdr_table[PHDR_SIZE * MAX_PHDRS];
 
 int read_at(HandleID file, size_t offset, void *buffer, size_t len) {
@@ -255,6 +273,76 @@ int open_child_cwd(HandleID from, const char *path, size_t len, HandleID *cwd) {
     return 0;
 }
 
+// From the model in child_fds: the three standard channels, and a grant in grants for
+// every other fd. Standard channels must be pipelines or regular files.
+int collect_fds(HandleID stdio[3], size_t *grant_count) {
+    for (int fd = 0; fd < 3; fd++) {
+        stdio[fd] = HANDLE_NONE;
+        if (!child_fds[fd].set)
+            continue;
+        const FdView &view = child_fds[fd].view;
+        const bool pipeline = fd == 0 ? view.pipeline_input : view.pipeline_output;
+        struct stat st{};
+        if (!pipeline && (stat_handle(view.handle, &st) || !is_plain_file(st)))
+            return ENOTSUP;
+        stdio[fd] = view.handle;
+    }
+
+    size_t count = 0;
+    for (int fd = 3; fd < MAX_CHILD_FDS; fd++) {
+        if (!child_fds[fd].set)
+            continue;
+        const FdView &view = child_fds[fd].view;
+        const size_t kind = view.pipeline_input ? FD_PIPELINE_INPUT
+                          : view.pipeline_output ? FD_PIPELINE_OUTPUT
+                          : FD_PLAIN;
+        grants[count++] = {view.handle, fd_rights(view), AccessRights(0), CAP_FD_BASE + (kind << 12) + fd};
+    }
+    *grant_count = count;
+    return 0;
+}
+
+// argv then envp as one buffer of NUL-terminated strings (freed by the caller).
+int pack_strings(char *const argv[], char *const envp[], char **strings, size_t *args_len, size_t *env_len) {
+    // like Linux, every string's pointer counts against the limit too
+    size_t argc, envc;
+    *args_len = measure(argv, &argc);
+    *env_len = measure(envp, &envc);
+    if (*args_len + *env_len + (argc + envc) * sizeof(char *) > SPAWN_ARGS_MAX)
+        return E2BIG;
+    // +1 so it is never empty
+    *strings = static_cast<char *>(malloc(*args_len + *env_len + 1));
+    if (!*strings)
+        return ENOMEM;
+    pack(envp, pack(argv, *strings));
+    return 0;
+}
+
+// The executable and, for a dynamic one, its interpreter. Both stay HANDLE_NONE or 0 when
+// they aren't opened.
+int open_image(const char *path, bool search, HandleID *image, HandleID *interpreter) {
+    char interpreter_path[256];
+    if (int error = find_executable(path, search, image))
+        return error;
+    if (int error = interpreter_of(*image, interpreter_path, sizeof interpreter_path))
+        return error;
+    if (!interpreter_path[0])
+        return 0;
+    return resolve_path(interpreter_path, AccessRights::READ | AccessRights::EXECUTE, interpreter);
+}
+
+// Bytes of startup_blob in use.
+size_t startup_size() {
+    return offsetof(PosixStartup, finished) + startup_blob.finished_count * sizeof startup_blob.finished[0];
+}
+
+void begin_startup_blob() {
+    memset(&startup_blob, 0, sizeof startup_blob);
+    startup_blob.magic = POSIX_STARTUP_MAGIC;
+    startup_blob.version = POSIX_STARTUP_VERSION;
+    startup_blob.umask = g_umask;
+}
+
 // Applies the file actions to a model of the child's fd table, starting from our
 // own minus close-on-exec, then spawns the child with that table.
 int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
@@ -263,16 +351,27 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
     if (procman == 0 || procman == HANDLE_NONE)
         return EPERM;
 
+    // The child inherits our mask and ignored signals through the startup blob.
+    const sigset_t *mask = nullptr;
+    const sigset_t *reset = nullptr;
     if (const auto *attr = __mlibc_spawnattr::from(attrs)) {
         // No process groups, sessions or scheduling classes here.
         // POSIX_SPAWN_RESETIDS holds trivially: effective ids always equal real ones.
-        // POSIX_SPAWN_SETSIGDEF holds trivially: a new image starts with default dispositions.
-        // POSIX_SPAWN_SETSIGMASK is accepted: nothing delivers signals to another process yet.
         constexpr int unsupported = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSID |
                                     POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_SETSCHEDULER;
         if (attr->__flags & unsupported)
             return ENOTSUP;
+        if (attr->__flags & POSIX_SPAWN_SETSIGMASK)
+            mask = &attr->__mask;
+        if (attr->__flags & POSIX_SPAWN_SETSIGDEF)
+            reset = &attr->__def;
     }
+    begin_startup_blob();
+    capture_startup_signals(&startup_blob, mask, reset);
+    // a new process starts with nothing pending
+    startup_blob.pending = 0;
+    // in a vfork child too: the process running it is the one that will wait
+    startup_blob.parent = self_info().pid;
 
     for (int fd = 0; fd < MAX_CHILD_FDS; fd++)
         child_fds[fd].set = describe_fd(fd, &child_fds[fd].view);
@@ -357,58 +456,18 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
             child_fds[fd].set = false;
     }
 
-    HandleID stdio[3] = {HANDLE_NONE, HANDLE_NONE, HANDLE_NONE};
-    for (int fd = 0; fd < 3; fd++) {
-        if (!child_fds[fd].set)
-            continue;
-        const FdView &view = child_fds[fd].view;
-        const bool pipeline = fd == 0 ? view.pipeline_input : view.pipeline_output;
-        struct stat st{};
-        if (!pipeline && (stat_handle(view.handle, &st) || !S_ISREG(st.st_mode))) {
-            release();
-            return ENOTSUP;
-        }
-        stdio[fd] = view.handle;
-    }
-
+    HandleID stdio[3];
     size_t grant_count = 0;
-    for (int fd = 3; fd < MAX_CHILD_FDS; fd++) {
-        if (!child_fds[fd].set)
-            continue;
-        const FdView &view = child_fds[fd].view;
-        const size_t kind = view.pipeline_input ? FD_PIPELINE_INPUT
-                          : view.pipeline_output ? FD_PIPELINE_OUTPUT
-                          : FD_PLAIN;
-        grants[grant_count++] = {view.handle, fd_rights(view), AccessRights(0), CAP_FD_BASE + (kind << 12) + fd};
-    }
-
-    // children can spawn too: execve is a spawn here, and a child can never
-    // reach anything we can't
-    grants[grant_count++] = {procman, AccessRights::CREATE, AccessRights(0), CAP_SPAWN};
-
-    // like Linux, every string's pointer counts against the limit too
-    size_t argc, envc;
-    const size_t args_len = measure(argv, &argc);
-    const size_t env_len = measure(envp, &envc);
-    if (args_len + env_len + (argc + envc) * sizeof(char *) > SPAWN_ARGS_MAX) {
-        release();
-        return E2BIG;
-    }
-    // args then env, in one allocation (+1 so it is never empty)
-    strings = static_cast<char *>(malloc(args_len + env_len + 1));
-    if (!strings) {
-        release();
-        return ENOMEM;
-    }
-    pack(envp, pack(argv, strings));
-    char interpreter_path[256];
-    if ((error = find_executable(path, search, &image)) ||
-        (error = interpreter_of(image, interpreter_path, sizeof interpreter_path)) ||
-        (interpreter_path[0] &&
-         (error = resolve_path(interpreter_path, AccessRights::READ | AccessRights::EXECUTE, &interpreter)))) {
+    size_t args_len = 0, env_len = 0;
+    if ((error = collect_fds(stdio, &grant_count)) ||
+        (error = pack_strings(argv, envp, &strings, &args_len, &env_len)) ||
+        (error = open_image(path, search, &image, &interpreter))) {
         release();
         return error;
     }
+
+    // children can spawn too, and a child can never reach anything we can't
+    grants[grant_count++] = {procman, AccessRights::CREATE, AccessRights(0), CAP_SPAWN};
 
     const char *slash = strrchr(path, '/');
     const char *name = slash ? slash + 1 : path;
@@ -442,6 +501,8 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
     spawn.has_descendant_grants = true;
     spawn.pool = g_mem_pool;
     spawn.interpreter = interpreter;
+    spawn.startup_ptr = reinterpret_cast<uintptr_t>(&startup_blob);
+    spawn.startup_len = startup_size();
 
     SyscallResult result = sys_invoke(procman, &inv);
     release();
@@ -485,7 +546,161 @@ int spawn_native(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
     return error;
 }
 
+// Replaces this image, keeping the process: its pid, its parent's handle to it, and its
+// children. The kernel builds the new handle table only from what we pass here, so
+// close-on-exec fds simply aren't passed. Returns only on failure, with nothing changed.
+int exec_locked(const char *path, char *const argv[], char *const envp[]) {
+    for (int fd = 0; fd < MAX_CHILD_FDS; fd++)
+        child_fds[fd].set = describe_fd(fd, &child_fds[fd].view) && !child_fds[fd].view.cloexec;
+
+    HandleID image = HANDLE_NONE;
+    HandleID interpreter = HANDLE_NONE;
+    char *strings = nullptr;
+    auto release = [&] {
+        free(strings);
+        // resolve_path leaves 0 behind when it fails, and handle 0 is our root
+        for (HandleID handle : {image, interpreter}) {
+            if (handle != HANDLE_NONE && handle != 0)
+                sys_close(handle);
+        }
+    };
+
+    HandleID stdio[3];
+    size_t grant_count = 0;
+    size_t args_len = 0, env_len = 0;
+    int error = 0;
+    if ((error = collect_fds(stdio, &grant_count)) ||
+        (error = pack_strings(argv, envp, &strings, &args_len, &env_len)) ||
+        (error = open_image(path, false, &image, &interpreter))) {
+        release();
+        return error;
+    }
+
+    // POSIX state for the new image: signals (with pending ones), and our children, which stay ours
+    begin_startup_blob();
+    capture_startup_signals(&startup_blob, nullptr, nullptr);
+    startup_blob.parent = parent_pid;
+
+    children_lock.lock();
+    for (size_t i = 0; i < child_count; i++) {
+        if (children[i].handle == HANDLE_NONE) {
+            auto &finished = startup_blob.finished[startup_blob.finished_count++];
+            finished.pid = children[i].pid;
+            finished.status = children[i].status;
+        } else {
+            grants[grant_count++] = {children[i].handle, AccessRights::READ | AccessRights::WRITE,
+                                     AccessRights(0), CAP_CHILD_BASE + i};
+        }
+    }
+    children_lock.unlock();
+
+    // The capabilities we were started with, other than fds: the process keeps its authority.
+    // One we've closed since fails the exec with EBADF.
+    if (g_init_pkg) {
+        for (size_t i = 0; i < g_init_pkg->capabilities_len; i++) {
+            const CapabilityGrant &grant = g_init_pkg->capabilities_ptr[i];
+            if ((grant.capability >= CAP_FD_BASE && grant.capability < CAP_FD_END) ||
+                (grant.capability >= CAP_CHILD_BASE && grant.capability < CAP_CHILD_END))
+                continue;
+            if (grant_count == SPAWN_GRANTS_MAX) {
+                release();
+                return E2BIG;
+            }
+            grants[grant_count++] = grant;
+        }
+    }
+
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_Proc;
+    inv.proc._0.tag = ProcOp::Tag::ProcOp_Execute;
+    auto &execute = inv.proc._0.execute;
+    execute.name_ptr = reinterpret_cast<uintptr_t>(name);
+    execute.name_len = strnlen(name, PROC_NAME_LEN_MAX);
+    execute.exec_handle = image;
+    execute.interpreter = interpreter;
+    execute.cwd_handle = g_cwd_handle;
+    execute.source = stdio[0];
+    execute.sink = stdio[1];
+    execute.report = stdio[2];
+    execute.capabilities_ptr = reinterpret_cast<uintptr_t>(grants);
+    execute.capabilities_len = grant_count;
+    execute.args_buffer_ptr = reinterpret_cast<uintptr_t>(strings);
+    execute.args_buffer_len = args_len;
+    execute.env_buffer_ptr = reinterpret_cast<uintptr_t>(strings + args_len);
+    execute.env_buffer_len = env_len;
+    execute.caught = startup_native_caught(startup_blob);
+    execute.startup_ptr = reinterpret_cast<uintptr_t>(&startup_blob);
+    execute.startup_len = startup_size();
+
+    SyscallResult result = sys_invoke(g_self_handle, &inv);
+    __ensure(result.error != SysError::Success); // success never returns to this image
+    release();
+    return map_error(result.error);
+}
+
+int exec_native(const char *path, char *const argv[], char *const envp[]) {
+    ensure_handles();
+    if (!path || !*path)
+        return ENOENT;
+    // another thread's vfork child owns the fd table and cwd right now
+    if (vfork_in_progress())
+        return EAGAIN;
+    spawn_lock.lock();
+    int error = exec_locked(path, argv, envp);
+    spawn_lock.unlock();
+    return error;
+}
+
 } // namespace
+
+void restore_startup_state() {
+    if (!g_init_pkg)
+        return;
+
+    const PosixStartup *startup = nullptr;
+    const size_t header = offsetof(PosixStartup, finished);
+    const size_t len = g_init_pkg->startup_len;
+    if (g_init_pkg->startup_ptr && len >= header) {
+        const auto *candidate = reinterpret_cast<const PosixStartup *>(g_init_pkg->startup_ptr);
+        if (candidate->magic == POSIX_STARTUP_MAGIC && candidate->version == POSIX_STARTUP_VERSION &&
+            candidate->finished_count <= POSIX_STARTUP_FINISHED_MAX &&
+            len >= header + candidate->finished_count * sizeof candidate->finished[0])
+            startup = candidate;
+    }
+
+    if (startup) {
+        parent_pid = startup->parent;
+        g_umask = startup->umask & 0777;
+    }
+
+    // children the previous image of this process started
+    children_lock.lock();
+    for (size_t i = 0; i < g_init_pkg->capabilities_len; i++) {
+        const CapabilityGrant &grant = g_init_pkg->capabilities_ptr[i];
+        if (grant.capability < CAP_CHILD_BASE || grant.capability >= CAP_CHILD_END)
+            continue;
+        ProcInfo info{};
+        if (child_count == MAX_CHILDREN || proc_info(grant.id, &info)) {
+            sys_close(grant.id);
+            continue;
+        }
+        children[child_count++] = {static_cast<pid_t>(info.pid), grant.id, 0};
+    }
+    if (startup) {
+        for (uint32_t i = 0; i < startup->finished_count && child_count < MAX_CHILDREN; i++) {
+            const pid_t pid = startup->finished[i].pid;
+            children[child_count++] = {pid, HANDLE_NONE, startup->finished[i].status};
+            if (pid >= next_finished_pid)
+                next_finished_pid = pid + 1;
+        }
+    }
+    children_lock.unlock();
+
+    restore_startup_signals(startup, g_init_pkg->notifications_handle);
+}
 
 pid_t record_finished_child(int wait_status) {
     children_lock.lock();
@@ -610,30 +825,19 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
     return 0;
 }
 
-// There is no image replacement. The new program runs as a child with our fds, and we
-// stand in for it until it exits, then exit with its status. A failure to start it
-// returns here like a failed execve, with nothing changed.
+// The kernel replaces the image in place (ProcOp::Execute), so the process keeps its pid
+// and its parent keeps waiting on it. A failure returns here with nothing changed.
 //
-// A vfork child's execve is a spawn from the child's fd table. The parent then returns
-// from vfork with the new program's pid.
+// A vfork child has no process of its own to replace: its execve is a spawn from the
+// child's fd table, and the parent then returns from vfork with the new program's pid.
 int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *const envp[]) {
-    pid_t pid;
-    if (int error = spawn_native(&pid, path, nullptr, nullptr, argv, envp, false))
-        return error;
-    if (vfork_child_active())
+    if (vfork_child_active()) {
+        pid_t pid;
+        if (int error = spawn_native(&pid, path, nullptr, nullptr, argv, envp, false))
+            return error;
         vfork_child_exec(pid);
-
-    // The new program holds its own copies of what it inherited. Drop ours, so close-on-exec
-    // fds really close and readers of our pipes see EOF when the program closes them.
-    for (size_t fd = 0; fd < g_fd_table.capacity; fd++)
-        close_fd_slot(static_cast<int>(fd));
-
-    int status = 0;
-    pid_t reaped;
-    if (Sysdeps<Waitpid>{}(pid, &status, 0, nullptr, &reaped))
-        Sysdeps<Exit>{}(127);
-    Sysdeps<Exit>{}(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
-    __builtin_unreachable();
+    }
+    return exec_native(path, argv, envp);
 }
 
 #endif // !MLIBC_BUILDING_RTLD

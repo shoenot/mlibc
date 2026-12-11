@@ -20,7 +20,11 @@
 //    read() and write() on an fd, act on the child's table.
 //  - exit() (not _exit) runs the parent's atexit handlers and flushes its stdio, as it
 //    would on Linux. POSIX leaves that undefined; use _exit.
-//  - One vfork at a time per process. A second one, from any thread, fails with EAGAIN.
+//  - One thread at a time runs vfork children. vfork from another thread fails with
+//    EAGAIN. A vfork child may vfork again, up to VFORK_DEPTH_MAX deep; each level saves
+//    and restores its parent's state the same way.
+//  - A grandchild that becomes a process is ours, not its vfork parent's: waitpid here
+//    reports it once that parent has ended.
 
 namespace mlibc {
 
@@ -42,10 +46,14 @@ static_assert(offsetof(VforkContext, rsp) == 8);
 static_assert(offsetof(VforkContext, rbx) == 16);
 static_assert(offsetof(VforkContext, r15) == 56);
 
-VforkContext g_context;
-// tid of the thread running as the vfork child, 0 when there is none
+// By nesting level: g_contexts[i] resumes the parent of the child at depth i + 1.
+VforkContext g_contexts[VFORK_DEPTH_MAX];
+HandleID g_saved_cwds[VFORK_DEPTH_MAX];
+mode_t g_saved_umasks[VFORK_DEPTH_MAX];
+// tid of the thread running vfork children, 0 when there are none
 unsigned int g_owner;
-HandleID g_saved_cwd;
+// how many vfork children are running on g_owner's thread; only that thread touches it
+size_t g_depth;
 
 } // namespace
 
@@ -107,17 +115,27 @@ __mlibc_vfork_resume:
 extern "C" VforkContext *__mlibc_vfork_begin() {
     mlibc::ensure_handles();
 
-    unsigned int expected = 0;
-    if (!__atomic_compare_exchange_n(&mlibc::g_owner, &expected, mlibc::this_tid(), false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        errno = EAGAIN;
-        return nullptr;
+    if (mlibc::vfork_child_active()) {
+        // a vfork child forking again nests on the same thread
+        if (mlibc::g_depth == mlibc::VFORK_DEPTH_MAX) {
+            errno = EAGAIN;
+            return nullptr;
+        }
+    } else {
+        unsigned int expected = 0;
+        if (!__atomic_compare_exchange_n(&mlibc::g_owner, &expected, mlibc::this_tid(), false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            errno = EAGAIN;
+            return nullptr;
+        }
     }
 
-    mlibc::vfork_save_fds();
-    mlibc::g_saved_cwd = g_cwd_handle;
-    mlibc::vfork_save_signals();
-    return &mlibc::g_context;
+    const size_t level = mlibc::g_depth++;
+    mlibc::vfork_save_fds(level);
+    mlibc::g_saved_cwds[level] = g_cwd_handle;
+    mlibc::g_saved_umasks[level] = g_umask;
+    mlibc::vfork_save_signals(level);
+    return &mlibc::g_contexts[level];
 }
 
 namespace mlibc {
@@ -125,19 +143,25 @@ namespace mlibc {
 namespace {
 
 [[noreturn]] void resume_parent(pid_t pid) {
+    const size_t level = --g_depth;
+
     // Signals first: until they're restored, any that arrive are deferred to the parent.
-    uint64_t deferred = vfork_restore_signals();
+    uint64_t deferred = vfork_restore_signals(level);
 
-    if (g_cwd_handle != g_saved_cwd && g_cwd_handle != VESPERTINE_HANDLE_CWD)
+    // a child's cwd is either its parent's or one it opened with chdir
+    if (g_cwd_handle != g_saved_cwds[level] && g_cwd_handle != VESPERTINE_HANDLE_CWD)
         sys_close(g_cwd_handle);
-    g_cwd_handle = g_saved_cwd;
+    g_cwd_handle = g_saved_cwds[level];
+    g_umask = g_saved_umasks[level];
 
-    vfork_restore_fds();
-    __atomic_store_n(&g_owner, 0, __ATOMIC_RELEASE);
+    vfork_restore_fds(level);
+    if (level == 0)
+        __atomic_store_n(&g_owner, 0, __ATOMIC_RELEASE);
 
-    // Signals sent to the parent while the child ran, now that the parent is back.
+    // Signals sent to the process while its children ran, now that it's back (none
+    // when this parent is itself a vfork child).
     vfork_deliver_signals(deferred);
-    __mlibc_vfork_resume(&g_context, pid);
+    __mlibc_vfork_resume(&g_contexts[level], pid);
 }
 
 } // namespace
@@ -147,8 +171,19 @@ bool vfork_child_active() {
     return owner && owner == this_tid();
 }
 
+bool vfork_in_progress() {
+    return __atomic_load_n(&g_owner, __ATOMIC_ACQUIRE) != 0;
+}
+
 bool vfork_holds_cwd(HandleID handle) {
-    return __atomic_load_n(&g_owner, __ATOMIC_ACQUIRE) && handle == g_saved_cwd;
+    if (!__atomic_load_n(&g_owner, __ATOMIC_ACQUIRE))
+        return false;
+    // any parent still waiting may need it back
+    for (size_t i = 0; i < g_depth; i++) {
+        if (handle == g_saved_cwds[i])
+            return true;
+    }
+    return false;
 }
 
 void vfork_child_exec(pid_t pid) {

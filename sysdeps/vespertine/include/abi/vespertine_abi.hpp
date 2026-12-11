@@ -49,12 +49,17 @@ constexpr static const CapabilityID CAP_FD_END = 0x13000;
 constexpr static const size_t FD_PLAIN = 0;
 constexpr static const size_t FD_PIPELINE_INPUT = 1;
 constexpr static const size_t FD_PIPELINE_OUTPUT = 2;
+// a POSIX image's child processes, handed to its replacement across execve: CAP_CHILD_BASE + index
+constexpr static const CapabilityID CAP_CHILD_BASE = 0x13000;
+constexpr static const CapabilityID CAP_CHILD_END = 0x14000;
 
 constexpr static const UserID SYSTEM_USER = 0;
 
 constexpr static const size_t PROC_NAME_LEN_MAX = 128;
 constexpr static const size_t SPAWN_ARGS_MAX = 2 * 1024 * 1024;
 constexpr static const size_t SPAWN_GRANTS_MAX = 1024;
+// largest startup blob Spawn and Execute accept (kernel/src/process/procman.rs STARTUP_MAX)
+constexpr static const size_t STARTUP_MAX = 4096;
 
 // Namespace bindings for ProcManOp::CreateNamespace. Each record is
 // [handle: u64 LE][kind: u8][rights: u8][path_len: u16 LE], then for TREE and SLOT a
@@ -99,6 +104,11 @@ struct ProcessInitPackage {
     AccessRights root_descendant_rights;
     AccessRights cwd_rights;
     AccessRights cwd_descendant_rights;
+    // the opaque blob the previous image or the spawner passed, null if there is none
+    const unsigned char *startup_ptr;
+    uintptr_t startup_len;
+    // receiver for the signals Execute's caught set claimed, or HANDLE_NONE
+    HandleID notifications_handle;
 };
 
 // Where the kernel places a new process's standard handles.
@@ -150,7 +160,15 @@ enum class ObjectType : uint32_t {
     File = 1,
     Directory = 2,
     Other = 3,
+    Device = 4,
 };
+
+// ObjectType bits, for opens that accept more than one kind
+constexpr uint8_t ACCEPT_FILE = 1 << 0;
+constexpr uint8_t ACCEPT_DIRECTORY = 1 << 1;
+constexpr uint8_t ACCEPT_OTHER = 1 << 2;
+constexpr uint8_t ACCEPT_DEVICE = 1 << 3;
+constexpr uint8_t ACCEPT_ANY = ACCEPT_FILE | ACCEPT_DIRECTORY | ACCEPT_OTHER | ACCEPT_DEVICE;
 
 struct FileStat {
     uint32_t object_type;
@@ -262,6 +280,8 @@ struct DirectoryOp {
     DirectoryOp_RenamePath,
     // The path of a directory handle in the caller's view.
     DirectoryOp_ViewPath,
+    // Opens whatever is at a path if its type is accepted, with rights chosen by that type.
+    DirectoryOp_OpenAny,
   };
 
   struct DirectoryOp_Link_Body {
@@ -364,6 +384,17 @@ struct DirectoryOp {
     uintptr_t buffer_len;
   };
 
+  struct DirectoryOp_OpenAny_Body {
+    HandleID start;
+    uintptr_t path_ptr;
+    uintptr_t path_len;
+    uint8_t accept;
+    AccessRights rights;
+    AccessRights optional;
+    AccessRights directory_rights;
+    AccessRights directory_descendants;
+  };
+
   Tag tag;
   union {
     DirectoryOp_Link_Body link;
@@ -382,6 +413,7 @@ struct DirectoryOp {
     DirectoryOp_EditPath_Body edit_path;
     DirectoryOp_RenamePath_Body rename_path;
     DirectoryOp_ViewPath_Body view_path;
+    DirectoryOp_OpenAny_Body open_any;
   };
 };
 
@@ -528,6 +560,8 @@ struct ProcOp {
     ProcOp_ClaimNotifications,
     ProcOp_Exit,
     ProcOp_Abort,
+    // Replaces this process's image, keeping the process. Returns only on failure.
+    ProcOp_Execute,
   };
 
   struct ProcOp_Terminate_Body {
@@ -582,6 +616,27 @@ struct ProcOp {
     uint32_t code;
   };
 
+  struct ProcOp_Execute_Body {
+    uintptr_t name_ptr;
+    uintptr_t name_len;
+    HandleID exec_handle;
+    HandleID interpreter;
+    HandleID cwd_handle;
+    HandleID source;
+    HandleID sink;
+    HandleID report;
+    uintptr_t capabilities_ptr;
+    uintptr_t capabilities_len;
+    uintptr_t args_buffer_ptr;
+    uintptr_t args_buffer_len;
+    uintptr_t env_buffer_ptr;
+    uintptr_t env_buffer_len;
+    // native signals the new image catches from its first instruction (ProcSignalSet)
+    uint64_t caught;
+    uintptr_t startup_ptr;
+    uintptr_t startup_len;
+  };
+
   Tag tag;
   union {
     ProcOp_Terminate_Body terminate;
@@ -595,6 +650,7 @@ struct ProcOp {
     ProcOp_ClaimNotifications_Body claim_notifications;
     ProcOp_Exit_Body exit;
     ProcOp_Abort_Body abort;
+    ProcOp_Execute_Body execute;
   };
 };
 
@@ -653,6 +709,9 @@ struct ProcManOp {
     bool has_descendant_grants;
     HandleID pool;
     HandleID interpreter;
+    // opaque to the kernel: copied to the child, which finds it in its ProcessInitPackage
+    uintptr_t startup_ptr;
+    uintptr_t startup_len;
   };
 
   struct ProcManOp_List_Body {
@@ -1086,7 +1145,7 @@ struct WinSize {
 };
 
 // Keep these in sync with os/lib/vespertine-abi (wire.rs decodes by these offsets).
-static_assert(sizeof(Invocation) == 176); // INVOCATION_WIRE_LEN
+static_assert(sizeof(Invocation) == 192); // INVOCATION_WIRE_LEN
 
 static_assert(sizeof(CapabilityGrant) == 24);
 static_assert(offsetof(CapabilityGrant, rights) == 8);
@@ -1103,7 +1162,10 @@ static_assert(offsetof(ProcessInitPackage, argc) == 72);
 static_assert(offsetof(ProcessInitPackage, envp) == 88);
 static_assert(offsetof(ProcessInitPackage, root_rights) == 96);
 static_assert(offsetof(ProcessInitPackage, cwd_descendant_rights) == 99);
-static_assert(sizeof(ProcessInitPackage) == 104);
+static_assert(offsetof(ProcessInitPackage, startup_ptr) == 104);
+static_assert(offsetof(ProcessInitPackage, startup_len) == 112);
+static_assert(offsetof(ProcessInitPackage, notifications_handle) == 120);
+static_assert(sizeof(ProcessInitPackage) == 128);
 
 static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Local) == 0);
 static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_MemPool) == 9);
@@ -1125,6 +1187,10 @@ static_assert(offsetof(DirectoryOp::DirectoryOp_OpenDirectory_Body, descendant_r
 static_assert(offsetof(DirectoryOp::DirectoryOp_OpenBeneath_Body, descendant_rights) == 17);
 static_assert(offsetof(DirectoryOp::DirectoryOp_EditPath_Body, edit) == 24);
 static_assert(offsetof(DirectoryOp::DirectoryOp_RenamePath_Body, to_len) == 32);
+static_assert(static_cast<unsigned>(DirectoryOp::Tag::DirectoryOp_OpenAny) == 16);
+static_assert(offsetof(DirectoryOp::DirectoryOp_OpenAny_Body, accept) == 24);
+static_assert(offsetof(DirectoryOp::DirectoryOp_OpenAny_Body, rights) == 25);
+static_assert(offsetof(DirectoryOp::DirectoryOp_OpenAny_Body, directory_descendants) == 28);
 
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_SpawnThread) == 3);
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Exit) == 10);
@@ -1134,12 +1200,18 @@ static_assert(offsetof(ProcOp::ProcOp_InsertHandle_Body, descendant_rights) == 9
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_ClaimNotifications) == 9);
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Abort) == 11);
 static_assert(offsetof(ProcOp, claim_notifications) == 8);
+static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Execute) == 12);
+static_assert(offsetof(ProcOp, execute) == 8);
+static_assert(offsetof(ProcOp::ProcOp_Execute_Body, report) == 56);
+static_assert(offsetof(ProcOp::ProcOp_Execute_Body, env_buffer_len) == 104);
+static_assert(offsetof(ProcOp::ProcOp_Execute_Body, caught) == 112);
+static_assert(offsetof(ProcOp::ProcOp_Execute_Body, startup_len) == 128);
 static_assert(static_cast<unsigned>(NotificationOp::Tag::NotificationOp_SetMask) == 1);
 static_assert(offsetof(NotificationOp, set_mask) == 8);
 static_assert(static_cast<unsigned>(ProcTermReason::Aborted) == 5);
 static_assert(static_cast<unsigned>(ThreadOp::ThreadOp_Join) == 1);
 
-static_assert(sizeof(ProcManOp) == 168);
+static_assert(sizeof(ProcManOp) == 184);
 static_assert(offsetof(ProcManOp, spawn) == 8);
 static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, root_rights) == 32);
 static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, root_descendant_rights) == 33);
@@ -1156,6 +1228,8 @@ static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, start_suspended) == 136)
 static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, has_descendant_grants) == 137);
 static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, pool) == 144);
 static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, interpreter) == 152);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, startup_ptr) == 160);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, startup_len) == 168);
 static_assert(offsetof(ProcManOp::ProcManOp_List_Body, sink) == 16);
 
 static_assert(offsetof(SocketOp::SocketOp_PublishPacket_Body, display_ptr) == 8);
