@@ -4,6 +4,7 @@
 #include <mlibc/lock.hpp>
 #include <mlibc/tid.hpp>
 #include <pthread.h>
+#include <sys/time.h>
 
 // POSIX signals on top of native process-control requests.
 //
@@ -311,6 +312,112 @@ int signal_self(int sig) {
     return 0;
 }
 
+// Handlers run on the signal thread or on the thread that raised the signal, never on an
+// interrupted thread's own stack, so an alternate stack is recorded and reported but never used.
+thread_local stack_t t_altstack = {nullptr, SS_DISABLE, 0};
+
+// ITIMER_REAL: a thread that waits for the deadline and raises SIGALRM in this process.
+// Like raise(), the handler runs on that thread. Re-arming sets the wake event so the
+// thread rereads the deadline.
+constexpr uint32_t TIMER_WAKE = Signal::USER_0;
+
+struct RealTimer {
+    FutexLock lock;
+    size_t deadline_ns = 0; // 0: disarmed
+    size_t interval_ns = 0;
+    HandleID wake = 0;
+    bool started = false;
+};
+
+RealTimer g_timer;
+
+size_t timeval_ns(const struct timeval &tv) {
+    return static_cast<size_t>(tv.tv_sec) * 1000000000 + static_cast<size_t>(tv.tv_usec) * 1000;
+}
+
+struct timeval ns_timeval(size_t ns) {
+    struct timeval tv{};
+    tv.tv_sec = static_cast<time_t>(ns / 1000000000);
+    tv.tv_usec = static_cast<suseconds_t>(ns % 1000000000 / 1000);
+    return tv;
+}
+
+int set_timer_wake(Signal signals) {
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_SetEvent;
+    inv.set_event.signals = signals;
+    return map_error(sys_invoke(g_timer.wake, &inv).error);
+}
+
+void *timer_thread(void *) {
+    for (;;) {
+        size_t deadline;
+        {
+            frg::unique_lock<FutexLock> guard{g_timer.lock};
+            set_timer_wake(0);
+            deadline = g_timer.deadline_ns;
+        }
+        // returns at the deadline or when re-armed; a timeout result needs no handling,
+        // the clock check below decides
+        WaitItem item{g_timer.wake, TIMER_WAKE, 0};
+        wait_poll_handles(&item, 1, deadline != 0, deadline);
+
+        size_t now = 0;
+        if (local_monotonic_ns(&now))
+            continue;
+        bool fire = false;
+        {
+            frg::unique_lock<FutexLock> guard{g_timer.lock};
+            if (g_timer.deadline_ns && now >= g_timer.deadline_ns) {
+                fire = true;
+                g_timer.deadline_ns = g_timer.interval_ns ? now + g_timer.interval_ns : 0;
+            }
+        }
+        if (fire)
+            deliver(bit(SIGALRM));
+    }
+}
+
+// Called with g_timer.lock held. The event and thread exist only once a timer is set.
+int start_timer_locked() {
+    if (g_timer.started)
+        return 0;
+    if (!g_timer.wake) {
+        Invocation inv{};
+        inv.tag = Invocation::Tag::Invocation_Local;
+        inv.local._0.tag = LocalOp::Tag::LocalOp_CreateEvent;
+        SyscallResult result = sys_invoke(HANDLE_LOCAL, &inv);
+        if (result.error != SysError::Success)
+            return map_error(result.error);
+        g_timer.wake = static_cast<HandleID>(result.value);
+    }
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    int error = pthread_create(&thread, &attr, timer_thread, nullptr);
+    pthread_attr_destroy(&attr);
+    if (error)
+        return error;
+    g_timer.started = true;
+    return 0;
+}
+
+void timer_value_locked(size_t now, struct itimerval *out) {
+    size_t left = g_timer.deadline_ns > now ? g_timer.deadline_ns - now : 0;
+    // an armed timer that is due but not yet fired reports the smallest nonzero value
+    if (g_timer.deadline_ns && !left)
+        left = 1000;
+    out->it_value = ns_timeval(left);
+    out->it_interval = ns_timeval(g_timer.interval_ns);
+}
+
+bool valid_timeval(const struct timeval &tv) {
+    return tv.tv_sec >= 0 && tv.tv_usec >= 0 && tv.tv_usec < 1000000;
+}
+
 } // namespace
 
 // A vfork child starts with the parent's dispositions and mask but nothing pending.
@@ -481,6 +588,56 @@ int Sysdeps<Kill>::operator()(pid_t pid, int sig) {
     if (!native_for(sig, &kind))
         return EINVAL; // no native meaning outside this process
     return signal_child(pid, &kind);
+}
+
+int Sysdeps<Sigaltstack>::operator()(const stack_t *ss, stack_t *oss) {
+    stack_t previous = t_altstack;
+    if (ss) {
+        if (ss->ss_flags & ~SS_DISABLE)
+            return EINVAL;
+        if (ss->ss_flags & SS_DISABLE) {
+            t_altstack = {nullptr, SS_DISABLE, 0};
+        } else {
+            if (ss->ss_size < MINSIGSTKSZ)
+                return ENOMEM;
+            t_altstack = *ss;
+            t_altstack.ss_flags = 0;
+        }
+    }
+    if (oss)
+        *oss = previous;
+    return 0;
+}
+
+int Sysdeps<GetItimer>::operator()(int which, struct itimerval *curr_value) {
+    if (which != ITIMER_REAL)
+        return EINVAL; // no per-process CPU time accounting for ITIMER_VIRTUAL or ITIMER_PROF
+    size_t now = 0;
+    if (int error = local_monotonic_ns(&now))
+        return error;
+    frg::unique_lock<FutexLock> guard{g_timer.lock};
+    timer_value_locked(now, curr_value);
+    return 0;
+}
+
+int Sysdeps<SetItimer>::operator()(int which, const struct itimerval *new_value, struct itimerval *old_value) {
+    if (which != ITIMER_REAL)
+        return EINVAL;
+    if (!valid_timeval(new_value->it_value) || !valid_timeval(new_value->it_interval))
+        return EINVAL;
+
+    size_t now = 0;
+    if (int error = local_monotonic_ns(&now))
+        return error;
+    frg::unique_lock<FutexLock> guard{g_timer.lock};
+    if (int error = start_timer_locked())
+        return error;
+    if (old_value)
+        timer_value_locked(now, old_value);
+    const size_t value = timeval_ns(new_value->it_value);
+    g_timer.deadline_ns = value ? now + value : 0;
+    g_timer.interval_ns = value ? timeval_ns(new_value->it_interval) : 0;
+    return set_timer_wake(TIMER_WAKE);
 }
 
 } // namespace mlibc

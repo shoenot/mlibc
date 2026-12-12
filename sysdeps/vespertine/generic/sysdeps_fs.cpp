@@ -941,4 +941,23 @@ int Sysdeps<Umask>::operator()(mode_t mode, mode_t *old) {
     return 0;
 }
 
+
+#ifndef MLIBC_BUILDING_RTLD
+// The kernel has no symbolic links, so an existing path is never one. Missing paths and
+// permission problems still report what Stat finds.
+int Sysdeps<Readlink>::operator()(const char *path, void *, size_t, ssize_t *) {
+    struct stat st;
+    if (int error = Sysdeps<Stat>()(fsfd_target::path, AT_FDCWD, path, 0, &st))
+        return error;
+    return EINVAL;
+}
+
+int Sysdeps<Readlinkat>::operator()(int dirfd, const char *path, void *, size_t, ssize_t *) {
+    struct stat st;
+    if (int error = Sysdeps<Stat>()(fsfd_target::fd_path, dirfd, path, 0, &st))
+        return error;
+    return EINVAL;
+}
+#endif // !MLIBC_BUILDING_RTLD
+
 } // namespace mlibc

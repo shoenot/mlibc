@@ -1,6 +1,9 @@
 #include "sysdeps_shared.hpp"
 
+#include <limits.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/select.h>
 
 namespace {
 
@@ -195,6 +198,78 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
         if (int error = wait_poll_handles(waits.items, waits.count, timeout > 0, deadline))
             return error;
     }
+}
+
+int Sysdeps<Pselect>::operator()(int num_fds, fd_set *read_set, fd_set *write_set, fd_set *except_set,
+        const struct timespec *timeout, const sigset_t *sigmask, int *num_events) {
+    if (num_fds < 0 || num_fds > FD_SETSIZE)
+        return EINVAL;
+
+    struct pollfd fds[FD_SETSIZE];
+    nfds_t count = 0;
+    for (int fd = 0; fd < num_fds; ++fd) {
+        short events = 0;
+        if (read_set && FD_ISSET(fd, read_set))
+            events |= POLLIN;
+        if (write_set && FD_ISSET(fd, write_set))
+            events |= POLLOUT;
+        if (except_set && FD_ISSET(fd, except_set))
+            events |= POLLPRI;
+        if (events)
+            fds[count++] = {fd, events, 0};
+    }
+
+    int ms = -1;
+    if (timeout) {
+        if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000)
+            return EINVAL;
+        long long total = timeout->tv_sec * 1000LL + (timeout->tv_nsec + 999999) / 1000000;
+        ms = total > INT_MAX ? INT_MAX : static_cast<int>(total);
+    }
+
+    sigset_t saved;
+    if (sigmask) {
+        if (int e = Sysdeps<Sigprocmask>()(SIG_SETMASK, sigmask, &saved))
+            return e;
+    }
+    int ready = 0;
+    int e = Sysdeps<Poll>()(fds, count, ms, &ready);
+    if (sigmask)
+        Sysdeps<Sigprocmask>()(SIG_SETMASK, &saved, nullptr);
+    if (e)
+        return e;
+
+    for (nfds_t i = 0; i < count; ++i) {
+        if (fds[i].revents & POLLNVAL)
+            return EBADF;
+    }
+
+    if (read_set)
+        FD_ZERO(read_set);
+    if (write_set)
+        FD_ZERO(write_set);
+    if (except_set)
+        FD_ZERO(except_set);
+
+    int total = 0;
+    for (nfds_t i = 0; i < count; ++i) {
+        int fd = fds[i].fd;
+        short wanted = fds[i].events, got = fds[i].revents;
+        if ((wanted & POLLIN) && (got & (POLLIN | POLLHUP | POLLERR))) {
+            FD_SET(fd, read_set);
+            ++total;
+        }
+        if ((wanted & POLLOUT) && (got & (POLLOUT | POLLERR))) {
+            FD_SET(fd, write_set);
+            ++total;
+        }
+        if ((wanted & POLLPRI) && (got & POLLPRI)) {
+            FD_SET(fd, except_set);
+            ++total;
+        }
+    }
+    *num_events = total;
+    return 0;
 }
 
 } // namespace mlibc

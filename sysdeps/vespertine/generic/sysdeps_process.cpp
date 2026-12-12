@@ -5,6 +5,7 @@
 #include <mlibc/spawn-types.hpp>
 #include <spawn.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #endif
 
@@ -838,6 +839,41 @@ int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *cons
         vfork_child_exec(pid);
     }
     return exec_native(path, argv, envp);
+}
+
+// Fixed facts until something enforces limits: the loader's main stack, the fd table's
+// capacity, and no core dumps. Everything else is unlimited.
+int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
+    if (resource < 0 || resource >= RLIMIT_NLIMITS)
+        return EINVAL;
+    rlim_t value = RLIM_INFINITY;
+    switch (resource) {
+        case RLIMIT_STACK:
+            value = 8 * 1024 * 1024;
+            break;
+        case RLIMIT_NOFILE:
+            ensure_handles();
+            value = g_fd_table.capacity;
+            break;
+        case RLIMIT_CORE:
+            value = 0;
+            break;
+    }
+    limit->rlim_cur = value;
+    limit->rlim_max = value;
+    return 0;
+}
+
+// Nothing is adjustable yet: a request that changes nothing succeeds, anything else is refused.
+int Sysdeps<SetRlimit>::operator()(int resource, const struct rlimit *limit) {
+    struct rlimit current;
+    if (int error = Sysdeps<GetRlimit>()(resource, &current))
+        return error;
+    if (limit->rlim_cur > limit->rlim_max)
+        return EINVAL;
+    if (limit->rlim_cur == current.rlim_cur && limit->rlim_max == current.rlim_max)
+        return 0;
+    return EPERM;
 }
 
 #endif // !MLIBC_BUILDING_RTLD
