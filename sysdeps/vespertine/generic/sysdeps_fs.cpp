@@ -4,6 +4,7 @@
 #include <mlibc/allocator.hpp>
 #include <unistd.h>
 #include <stdint.h>
+#include <sys/statvfs.h>
 
 namespace mlibc {
 
@@ -34,13 +35,14 @@ static int path_start(int dirfd, const char *path, HandleID *start) {
     return S_ISDIR(st.st_mode) ? 0 : ENOTDIR;
 }
 
-static int open_path(const char *path, AccessRights rights, AccessRights optional, bool directory_ok, HandleID *handle) {
+static int open_path(HandleID start, const char *path, AccessRights rights, AccessRights optional,
+        bool directory_ok, HandleID *handle) {
     const uint8_t accept = directory_ok ? ACCEPT_ANY : static_cast<uint8_t>(ACCEPT_ANY & ~ACCEPT_DIRECTORY);
     Invocation inv{};
     inv.tag = Invocation::Tag::Invocation_Directory;
     inv.directory._0.tag = DirectoryOp::Tag::DirectoryOp_OpenAny;
     inv.directory._0.open_any = {
-        g_cwd_handle, reinterpret_cast<uintptr_t>(path), strlen(path), accept,
+        start, reinterpret_cast<uintptr_t>(path), strlen(path), accept,
         rights, optional,
         AccessRights::LIST | AccessRights::TRAVERSE, AccessRights(0),
     };
@@ -490,67 +492,61 @@ static void label_created(HandleID handle, mode_t mode) {
     (void)::sys_invoke(handle, &invocation);
 }
 
-int Sysdeps<Open>::operator()(
-        const char *path,
-        int flags,
-        unsigned int mode,
-        int *fd) {
+static int open_existing(HandleID start, const char *path, int flags, HandleID *handle) {
+    if (flags & O_DIRECTORY)
+        return resolve_path_from(path, start, AccessRights::LIST | AccessRights::TRAVERSE, handle);
+
+    const int access = flags & O_ACCMODE;
+    AccessRights required = AccessRights::READ;
+    if (access == O_WRONLY)
+        required = AccessRights::WRITE;
+    else if (access == O_RDWR)
+        required = AccessRights::READ | AccessRights::WRITE;
+
+    AccessRights optional = AccessRights::MUTATE;
+    if (access == O_RDONLY)
+        optional = optional | AccessRights::EXECUTE;
+
+    const bool directory_ok = access == O_RDONLY && !(flags & (O_CREAT | O_TRUNC));
+    return open_path(start, path, required, optional, directory_ok, handle);
+}
+
+static int create_at(HandleID start, const char *path, mode_t mode, HandleID *handle) {
+    if (int error = edit_path(start, path, PathEdit::CreateFile, handle))
+        return error;
+    label_created(*handle, mode);
+    return 0;
+}
+
+int Sysdeps<Open>::operator()(const char *path, int flags, mode_t mode, int *fd) {
+    return sysdep<Openat>(AT_FDCWD, path, flags, mode, fd);
+}
+
+int Sysdeps<Openat>::operator()(int dirfd, const char *path, int flags, mode_t mode, int *fd) {
     ensure_handles();
-    
-    if (!path || !*path || !fd)
+    if (!fd)
         return EINVAL;
-    
-    char local_path[256];
-    size_t length = strlen(path);
-    
-    if (length >= sizeof(local_path))
-        return ENAMETOOLONG;
-    
-    memcpy(local_path, path, length + 1);
-    
+
+    HandleID start;
+    if (int error = path_start(dirfd, path, &start))
+        return error;
+
     HandleID file_handle;
-    int resolve_error;
-    if (flags & O_DIRECTORY) {
-        resolve_error = resolve_path(local_path, AccessRights::LIST | AccessRights::TRAVERSE, &file_handle);
+    int error;
+    if ((flags & O_CREAT) && (flags & O_EXCL)) {
+        // Never opens an existing name, so EEXIST wins over EACCES and EISDIR.
+        error = create_at(start, path, mode, &file_handle);
     } else {
-        const int access = flags & O_ACCMODE;
-        AccessRights required = AccessRights::READ;
-        if (access == O_WRONLY)
-            required = AccessRights::WRITE;
-        else if (access == O_RDWR)
-            required = AccessRights::READ | AccessRights::WRITE;
-
-        // execute lets a read-only fd back a private executable mapping; mutate lets
-        // fchmod and fchown work through the fd. granted only where the caller has them
-        AccessRights optional = AccessRights::MUTATE;
-        if (access == O_RDONLY)
-            optional = optional | AccessRights::EXECUTE;
-
-        // read-only, a directory is a directory fd (fchdir, fdopendir, openat).
-        // for writing, creating or truncating it's EISDIR
-        const bool directory_ok = access == O_RDONLY && !(flags & (O_CREAT | O_TRUNC));
-        resolve_error = open_path(local_path, required, optional, directory_ok, &file_handle);
-    }
-    
-    if (!resolve_error) {
-        // O_CREAT | O_EXCL must fail when the file already exists.
-        if ((flags & O_CREAT) && (flags & O_EXCL)) {
-            ::sys_close(file_handle);
-            return EEXIST;
+        error = open_existing(start, path, flags, &file_handle);
+        if (error == ENOENT && (flags & O_CREAT)) {
+            error = create_at(start, path, mode, &file_handle);
+            // Someone else created it in between: open theirs.
+            if (error == EEXIST)
+                error = open_existing(start, path, flags, &file_handle);
         }
-    } else {
-        if (resolve_error != ENOENT)
-            return resolve_error;
-
-        if (!(flags & O_CREAT))
-            return ENOENT;
-
-        int e = edit_path(g_cwd_handle, path, PathEdit::CreateFile, &file_handle);
-        if (e)
-            return e;
-        label_created(file_handle, mode);
     }
-
+    if (error)
+        return error;
 
     if (flags & O_NONBLOCK) {
         struct stat st{};
@@ -790,6 +786,93 @@ int Sysdeps<Fchownat>::operator()(int dirfd, const char *path, uid_t owner, gid_
     return metadata_at(dirfd, path, flags, &op);
 }
 
+static_assert(TIME_NOW == UTIME_NOW && TIME_OMIT == UTIME_OMIT);
+
+static int fs_stat_handle(HandleID handle, struct statvfs *out) {
+    FsStats fs{};
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_File;
+    inv.file._0.tag = FileOp::Tag::FileOp_FilesystemStat;
+    inv.file._0.filesystem_stat.stat_ptr = reinterpret_cast<uintptr_t>(&fs);
+    if (int error = map_error(::sys_invoke(handle, &inv).error))
+        return error;
+
+    *out = {};
+    out->f_bsize = fs.block_size;
+    out->f_frsize = fs.block_size;
+    out->f_blocks = fs.total_blocks;
+    out->f_bfree = fs.free_blocks;
+    out->f_bavail = fs.available_blocks;
+    out->f_files = fs.total_inodes;
+    out->f_ffree = fs.free_inodes;
+    out->f_favail = fs.free_inodes;
+    out->f_fsid = fs.filesystem_id;
+    out->f_namemax = fs.maximum_name_length;
+    // Vespertine has no setuid bits.
+    out->f_flag = ST_NOSUID;
+    if (fs.flags & FILESYSTEM_READ_ONLY)
+        out->f_flag |= ST_RDONLY;
+    if (!(fs.flags & FILESYSTEM_RECORDS_ATIME))
+        out->f_flag |= ST_NOATIME;
+    return 0;
+}
+
+int Sysdeps<Statvfs>::operator()(const char *path, struct statvfs *out) {
+    if (!path || !out)
+        return EFAULT;
+    if (!*path)
+        return ENOENT;
+    ensure_handles();
+
+    HandleID handle;
+    if (int error = resolve_path(path, AccessRights(0), &handle))
+        return error;
+    int error = fs_stat_handle(handle, out);
+    ::sys_close(handle);
+    return error;
+}
+
+int Sysdeps<Fstatvfs>::operator()(int fd, struct statvfs *out) {
+    if (!out)
+        return EFAULT;
+    ensure_handles();
+
+    HandleID handle;
+    if (int error = fd_handle(fd, &handle))
+        return error;
+    return fs_stat_handle(handle, out);
+}
+
+static bool valid_time(const struct timespec &time) {
+    return time.tv_nsec == UTIME_NOW
+        || time.tv_nsec == UTIME_OMIT
+        || (time.tv_nsec >= 0 && time.tv_nsec < 1000000000);
+}
+
+int Sysdeps<Utimensat>::operator()(int dirfd, const char *pathname, const struct timespec times[2], int flags) {
+    FileOp op{};
+    op.tag = FileOp::Tag::FileOp_SetTimes;
+    if (times) {
+        if (!valid_time(times[0]) || !valid_time(times[1]))
+            return EINVAL;
+        op.set_times = {
+            times[0].tv_sec, times[0].tv_nsec,
+            times[1].tv_sec, times[1].tv_nsec,
+        };
+    } else {
+        op.set_times = { 0, TIME_NOW, 0, TIME_NOW };
+    }
+
+    // futimens passes a null path to mean dirfd itself.
+    if (!pathname) {
+        if (dirfd < 0)
+            return EBADF;
+        pathname = "";
+        flags |= AT_EMPTY_PATH;
+    }
+    return metadata_at(dirfd, pathname, flags, &op);
+}
+
 static int change_cwd(HandleID start, const char *path) {
     Invocation inv{};
     inv.tag = Invocation::Tag::Invocation_Directory;
@@ -943,8 +1026,7 @@ int Sysdeps<Umask>::operator()(mode_t mode, mode_t *old) {
 
 
 #ifndef MLIBC_BUILDING_RTLD
-// The kernel has no symbolic links, so an existing path is never one. Missing paths and
-// permission problems still report what Stat finds.
+// no symlinks in vespertine
 int Sysdeps<Readlink>::operator()(const char *path, void *, size_t, ssize_t *) {
     struct stat st;
     if (int error = Sysdeps<Stat>()(fsfd_target::path, AT_FDCWD, path, 0, &st))
@@ -957,6 +1039,22 @@ int Sysdeps<Readlinkat>::operator()(int dirfd, const char *path, void *, size_t,
     if (int error = Sysdeps<Stat>()(fsfd_target::fd_path, dirfd, path, 0, &st))
         return error;
     return EINVAL;
+}
+
+int Sysdeps<Symlink>::operator()(const char *, const char *) {
+    return EPERM;
+}
+
+int Sysdeps<Symlinkat>::operator()(const char *, int, const char *) {
+    return EPERM;
+}
+
+int Sysdeps<Link>::operator()(const char *, const char *) { 
+    return EPERM; 
+}
+
+int Sysdeps<Linkat>::operator()(int, const char *, int, const char *, int) { 
+    return EPERM; 
 }
 #endif // !MLIBC_BUILDING_RTLD
 

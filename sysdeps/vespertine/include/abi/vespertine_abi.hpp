@@ -189,6 +189,25 @@ struct FileStat {
     int64_t ctime_nsec;
 };
 
+struct FsStats {
+    uint64_t total_blocks;
+    uint64_t free_blocks;
+    uint64_t available_blocks;
+    uint64_t total_inodes;
+    uint64_t free_inodes;
+    uint64_t filesystem_id;
+    uint32_t block_size;
+    uint32_t maximum_name_length;
+    uint32_t filesystem_kind;
+    uint32_t flags;
+};
+
+constexpr uint32_t FILESYSTEM_READ_ONLY = 1 << 0;
+constexpr uint32_t FILESYSTEM_RECORDS_ATIME = 1 << 1;
+
+constexpr int64_t TIME_NOW = (int64_t(1) << 30) - 1;
+constexpr int64_t TIME_OMIT = (int64_t(1) << 30) - 2;
+
 enum class ProcState { Running, Terminating, Terminated, Suspended };
 enum class ProcTermReason { None, Exited, Terminated, Faulted, TerminatedBySignal, Aborted };
 
@@ -432,6 +451,8 @@ struct FileOp {
     FileOp_ChangePermissions,
     FileOp_ChangeOwner,
     FileOp_SetAppend,
+    FileOp_FilesystemStat,
+    FileOp_SetTimes,
   };
 
   struct FileOp_Read_Body {
@@ -494,6 +515,17 @@ struct FileOp {
       uint8_t enabled;
   };
 
+  struct FileOp_FilesystemStat_Body {
+    uintptr_t stat_ptr;
+  };
+
+  struct FileOp_SetTimes_Body {
+    int64_t accessed_time_s;
+    int64_t accessed_time_ns;
+    int64_t modified_time_s;
+    int64_t modified_time_ns;
+  };
+
   Tag tag;
   union {
     FileOp_Read_Body read;
@@ -507,6 +539,8 @@ struct FileOp {
     FileOp_ChangePermissions_Body change_permissions;
     FileOp_ChangeOwner_Body change_owner;
     FileOp_SetAppend_Body set_append;
+    FileOp_FilesystemStat_Body filesystem_stat;
+    FileOp_SetTimes_Body set_times;
   };
 };
 
@@ -1191,6 +1225,14 @@ static_assert(static_cast<unsigned>(DirectoryOp::Tag::DirectoryOp_OpenAny) == 16
 static_assert(offsetof(DirectoryOp::DirectoryOp_OpenAny_Body, accept) == 24);
 static_assert(offsetof(DirectoryOp::DirectoryOp_OpenAny_Body, rights) == 25);
 static_assert(offsetof(DirectoryOp::DirectoryOp_OpenAny_Body, directory_descendants) == 28);
+static_assert(sizeof(FsStats) == 64);
+static_assert(offsetof(FsStats, block_size) == 48);
+static_assert(offsetof(FsStats, filesystem_kind) == 56);
+static_assert(offsetof(FsStats, flags) == 60);
+static_assert(static_cast<unsigned>(FileOp::Tag::FileOp_FilesystemStat) == 13);
+static_assert(static_cast<unsigned>(FileOp::Tag::FileOp_SetTimes) == 14);
+static_assert(offsetof(FileOp, set_times) == 8);
+static_assert(offsetof(FileOp::FileOp_SetTimes_Body, modified_time_ns) == 24);
 
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_SpawnThread) == 3);
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Exit) == 10);
