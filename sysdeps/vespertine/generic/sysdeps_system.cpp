@@ -1,7 +1,7 @@
 #include <sys/utsname.h>
 #include <string.h>
 #include <unistd.h>
-#include <mlibc/arch-defs.hpp>
+#include <mlibc/page_size.hpp>
 #include "sysdeps_shared.hpp"
 #include "vespertine/system.h"
 
