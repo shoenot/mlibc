@@ -8,7 +8,7 @@
 
 // POSIX signals on top of native process-control requests.
 //
-// SIGINT and SIGTERM map onto ProcSignal::Interrupt and ::Terminate, they're the only
+// SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGCHLD and SIGWINCH map onto native kinds, they're the only
 // signals that cross process boundaries (plus SIGKILL, which is never delivered). 
 // Every other signal exists only inside this process: 
 // they all work, but there's no native meaning to send it elsewhere.
@@ -30,6 +30,10 @@ struct NativeSignal {
 constexpr NativeSignal NATIVE_SIGNALS[] = {
     {SIGINT, ProcSignal::Interrupt},
     {SIGTERM, ProcSignal::Terminate},
+    {SIGHUP, ProcSignal::Hangup},
+    {SIGQUIT, ProcSignal::Quit},
+    {SIGCHLD, ProcSignal::ChildExited},
+    {SIGWINCH, ProcSignal::WindowChanged},
 };
 
 bool native_for(int sig, ProcSignal *kind) {
@@ -577,10 +581,20 @@ int Sysdeps<Kill>::operator()(pid_t pid, int sig) {
     ensure_handles();
     if (sig < 0 || sig > MAX_SIGNAL)
         return EINVAL;
-    if (pid == 0 || pid == Sysdeps<GetPid>{}())
+    if (pid == 0 || pid < -1) {
+        const pid_t pgid = pid == 0 ? 0 : -pid;
+        if (sig == 0)
+            return signal_group(pgid, nullptr);
+        ProcSignal kind;
+        if (native_for(sig, &kind))
+            return signal_group(pgid, &kind);
+        // no native meaning outside this process: only we can get it
+        return pid == 0 ? signal_self(sig) : EINVAL;
+    }
+    if (pid == Sysdeps<GetPid>{}())
         return signal_self(sig);
     if (pid < 0)
-        return ENOSYS; // no process groups
+        return ENOSYS; // kill(-1): there's no way to reach every process
     if (sig == 0)
         return signal_child(pid, nullptr);
 

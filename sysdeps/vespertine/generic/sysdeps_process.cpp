@@ -86,6 +86,8 @@ struct Child {
     HandleID handle;
     // that child's wait status
     int status;
+    // its process group as we last set it, 0 when unknown
+    pid_t pgid;
 };
 
 // children not yet reaped by waitpid
@@ -96,6 +98,133 @@ FutexLock children_lock;
 // pids for vfork children that never became processes, well clear of real ones
 constexpr pid_t FIRST_FINISHED_PID = 0x40000000;
 pid_t next_finished_pid = FIRST_FINISHED_PID;
+
+// Process groups are TaskGroups, and a pgid is the pid of the group's first member.
+// Our own group is in the init package's slot, wherever setpgid moves us. Groups we
+// created are kept here, so a pgid can be turned back into a handle; a group we never
+// held a handle to can't be named. Taken before children_lock.
+struct Group {
+    pid_t pgid;
+    HandleID handle;
+};
+
+constexpr size_t MAX_GROUPS = 32;
+Group groups[MAX_GROUPS];
+size_t group_count;
+FutexLock groups_lock;
+
+// what the terminal's foreground group is as far as this process knows; 0 is our own
+pid_t tty_pgrp;
+
+// by vfork level: the group the child asked for, 0 for a new one, -1 for ours
+pid_t pending_pgids[VFORK_DEPTH_MAX];
+
+HandleID own_group() {
+    return g_init_pkg ? g_init_pkg->task_group_handle : HANDLE_NONE;
+}
+
+int group_info(HandleID group, TaskGroupInfo *info) {
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_TaskGroup;
+    inv.task_group._0.tag = TaskGroupOp::Tag::TaskGroupOp_GetInfo;
+    inv.task_group._0.get_info.info_ptr = reinterpret_cast<uintptr_t>(info);
+    return map_error(sys_invoke(group, &inv).error);
+}
+
+pid_t own_pgid() {
+    TaskGroupInfo info{};
+    const HandleID group = own_group();
+    if (group == HANDLE_NONE || group_info(group, &info) || !info.leader)
+        return self_info().pid;
+    return static_cast<pid_t>(info.leader);
+}
+
+int create_group(HandleID *group) {
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_Local;
+    inv.local._0.tag = LocalOp::Tag::LocalOp_CreateTaskGroup;
+    SyscallResult result = sys_invoke(HANDLE_LOCAL, &inv);
+    if (result.error != SysError::Success)
+        return map_error(result.error);
+    *group = result.value;
+    return 0;
+}
+
+int assign_group(HandleID group, HandleID process) {
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_TaskGroup;
+    inv.task_group._0.tag = TaskGroupOp::Tag::TaskGroupOp_Assign;
+    inv.task_group._0.assign.process = process;
+    return map_error(sys_invoke(group, &inv).error);
+}
+
+void forget_group_locked(size_t index) {
+    sys_close(groups[index].handle);
+    groups[index] = groups[--group_count];
+}
+
+// A group closes for good once its last member leaves, and only then has no members:
+// we keep a group only after it has one.
+bool group_closed(HandleID group) {
+    TaskGroupInfo info{};
+    return group_info(group, &info) || !info.members;
+}
+
+int find_group_locked(pid_t pgid, HandleID *group) {
+    if (own_group() != HANDLE_NONE && own_pgid() == pgid) {
+        *group = own_group();
+        return 0;
+    }
+    for (size_t i = 0; i < group_count; i++) {
+        if (groups[i].pgid != pgid)
+            continue;
+        if (group_closed(groups[i].handle)) {
+            forget_group_locked(i);
+            return ESRCH;
+        }
+        *group = groups[i].handle;
+        return 0;
+    }
+    return ESRCH;
+}
+
+// Takes the handle. With no room even after dropping closed groups, the group still
+// works, but nothing here can name it again.
+void remember_group_locked(pid_t pgid, HandleID group) {
+    if (group_count == MAX_GROUPS) {
+        for (size_t i = group_count; i-- > 0;) {
+            if (group_closed(groups[i].handle))
+                forget_group_locked(i);
+        }
+    }
+    if (group_count == MAX_GROUPS) {
+        sys_close(group);
+        return;
+    }
+    groups[group_count++] = {pgid, group};
+}
+
+struct GroupChoice {
+    HandleID handle;
+    pid_t pgid;
+    // created for this spawn: the child leads it
+    bool fresh;
+};
+
+// pgid -1 is our own group, 0 a new one the child leads, anything else an existing one
+int choose_group_locked(pid_t pgid, GroupChoice *out) {
+    *out = {own_group(), 0, false};
+    if (pgid < 0) {
+        out->pgid = own_pgid();
+        return 0;
+    }
+    if (pgid == 0) {
+        out->fresh = true;
+        return create_group(&out->handle);
+    }
+    out->pgid = pgid;
+    return find_group_locked(pgid, &out->handle) ? EPERM : 0;
+}
 
 // spawn_native's working state is static, too big for small thread stacks
 FutexLock spawn_lock;
@@ -236,6 +365,10 @@ int posix_signal_of(uint32_t kind) {
     switch (static_cast<ProcSignal>(kind)) {
     case ProcSignal::Interrupt: return SIGINT;
     case ProcSignal::Terminate: return SIGTERM;
+    case ProcSignal::Hangup: return SIGHUP;
+    case ProcSignal::Quit: return SIGQUIT;
+    case ProcSignal::ChildExited: return SIGCHLD;
+    case ProcSignal::WindowChanged: return SIGWINCH;
     default: return SIGKILL;
     }
 }
@@ -347,7 +480,8 @@ void begin_startup_blob() {
 // Applies the file actions to a model of the child's fd table, starting from our
 // own minus close-on-exec, then spawns the child with that table.
 int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
-                 const posix_spawnattr_t *attrs, char *const argv[], char *const envp[], bool search) {
+                 const posix_spawnattr_t *attrs, char *const argv[], char *const envp[], bool search,
+                 pid_t pgid) {
     const HandleID procman = find_capability(CAP_SPAWN);
     if (procman == 0 || procman == HANDLE_NONE)
         return EPERM;
@@ -356,12 +490,18 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
     const sigset_t *mask = nullptr;
     const sigset_t *reset = nullptr;
     if (const auto *attr = __mlibc_spawnattr::from(attrs)) {
-        // No process groups, sessions or scheduling classes here.
+        // No scheduling classes here, and a session is just a new process group.
         // POSIX_SPAWN_RESETIDS holds trivially: effective ids always equal real ones.
-        constexpr int unsupported = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSID |
-                                    POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_SETSCHEDULER;
+        constexpr int unsupported = POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_SETSCHEDULER;
         if (attr->__flags & unsupported)
             return ENOTSUP;
+        if (attr->__flags & POSIX_SPAWN_SETSID) {
+            pgid = 0;
+        } else if (attr->__flags & POSIX_SPAWN_SETPGROUP) {
+            if (attr->__pgrp < 0)
+                return EINVAL;
+            pgid = attr->__pgrp;
+        }
         if (attr->__flags & POSIX_SPAWN_SETSIGMASK)
             mask = &attr->__mask;
         if (attr->__flags & POSIX_SPAWN_SETSIGDEF)
@@ -470,6 +610,14 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
     // children can spawn too, and a child can never reach anything we can't
     grants[grant_count++] = {procman, AccessRights::CREATE, AccessRights(0), CAP_SPAWN};
 
+    groups_lock.lock();
+    GroupChoice group;
+    if ((error = choose_group_locked(pgid, &group))) {
+        groups_lock.unlock();
+        release();
+        return error;
+    }
+
     const char *slash = strrchr(path, '/');
     const char *name = slash ? slash + 1 : path;
     // our startup cwd carries the rights we were given; one from chdir is a traverse-only position
@@ -504,18 +652,32 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
     spawn.interpreter = interpreter;
     spawn.startup_ptr = reinterpret_cast<uintptr_t>(&startup_blob);
     spawn.startup_len = startup_size();
+    spawn.task_group = group.handle;
+    spawn.caught = 0;
 
     SyscallResult result = sys_invoke(procman, &inv);
     release();
-    if (result.error != SysError::Success)
+    if (result.error != SysError::Success) {
+        if (group.fresh)
+            sys_close(group.handle);
+        groups_lock.unlock();
         return map_error(result.error);
+    }
 
     const HandleID process = result.value;
     ProcInfo info{};
     if ((error = proc_info(process, &info))) {
+        if (group.fresh)
+            sys_close(group.handle);
+        groups_lock.unlock();
         sys_close(process);
         return error;
     }
+    if (group.fresh) {
+        group.pgid = static_cast<pid_t>(info.pid);
+        remember_group_locked(group.pgid, group.handle);
+    }
+    groups_lock.unlock();
 
     children_lock.lock();
     if (child_count == MAX_CHILDREN) {
@@ -529,7 +691,7 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
         sys_close(process);
         return EAGAIN;
     }
-    children[child_count++] = {static_cast<pid_t>(info.pid), process, 0};
+    children[child_count++] = {static_cast<pid_t>(info.pid), process, 0, group.pgid};
     children_lock.unlock();
 
     *pid = static_cast<pid_t>(info.pid);
@@ -537,12 +699,13 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
 }
 
 int spawn_native(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
-                 const posix_spawnattr_t *attrs, char *const argv[], char *const envp[], bool search) {
+                 const posix_spawnattr_t *attrs, char *const argv[], char *const envp[], bool search,
+                 pid_t pgid) {
     ensure_handles();
     if (!path || !*path)
         return ENOENT;
     spawn_lock.lock();
-    int error = spawn_locked(pid, path, actions, attrs, argv, envp, search);
+    int error = spawn_locked(pid, path, actions, attrs, argv, envp, search, pgid);
     spawn_lock.unlock();
     return error;
 }
@@ -703,6 +866,26 @@ void restore_startup_state() {
     restore_startup_signals(startup, g_init_pkg->notifications_handle);
 }
 
+void vfork_reset_pgid(size_t level) {
+    pending_pgids[level] = -1;
+}
+
+int signal_group(pid_t pgid, const ProcSignal *kind) {
+    ensure_handles();
+    groups_lock.lock();
+    HandleID group = own_group();
+    int error = pgid ? find_group_locked(pgid, &group) : (group == HANDLE_NONE ? ESRCH : 0);
+    if (!error && kind) {
+        Invocation inv{};
+        inv.tag = Invocation::Tag::Invocation_TaskGroup;
+        inv.task_group._0.tag = TaskGroupOp::Tag::TaskGroupOp_Signal;
+        inv.task_group._0.signal.code = static_cast<uint32_t>(*kind);
+        error = map_error(sys_invoke(group, &inv).error);
+    }
+    groups_lock.unlock();
+    return error;
+}
+
 pid_t record_finished_child(int wait_status) {
     children_lock.lock();
     const pid_t pid = next_finished_pid++;
@@ -745,7 +928,7 @@ int Sysdeps<PosixSpawn>::operator()(pid_t *pid, const char *path, const posix_sp
                                     const posix_spawnattr_t *attrs, char *const argv[], char *const envp[],
                                     bool search_path) {
     pid_t child;
-    if (int error = spawn_native(&child, path, file_actions, attrs, argv, envp, search_path))
+    if (int error = spawn_native(&child, path, file_actions, attrs, argv, envp, search_path, -1))
         return error;
     // posix_spawn's pid argument may be null
     if (pid)
@@ -761,12 +944,16 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
     if (flags & ~(WNOHANG | WUNTRACED | WCONTINUED))
         return EINVAL;
 
-    // no process groups: 0 and -pgid wait for any child, like -1
+    // 0 and -pgid match by the group we last put each child in; one whose group we
+    // don't know matches either
+    const pid_t pgid = pid == 0 ? own_pgid() : -pid;
     WaitItem items[MAX_CHILDREN];
     size_t count = 0;
     children_lock.lock();
     for (size_t i = 0; i < child_count; i++) {
         if (pid > 0 && children[i].pid != pid)
+            continue;
+        if (pid != -1 && pid <= 0 && children[i].pgid && children[i].pgid != pgid)
             continue;
         if (children[i].handle == HANDLE_NONE) {
             // a vfork child that never became a process has already ended
@@ -834,11 +1021,147 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
 int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *const envp[]) {
     if (vfork_child_active()) {
         pid_t pid;
-        if (int error = spawn_native(&pid, path, nullptr, nullptr, argv, envp, false))
+        if (int error = spawn_native(&pid, path, nullptr, nullptr, argv, envp, false, pending_pgids[vfork_level()]))
             return error;
         vfork_child_exec(pid);
     }
     return exec_native(path, argv, envp);
+}
+
+// pid 0 and our own pid are us. In a vfork child they're the child, which has no process
+// until it execs: setpgid records the group, and the spawn joins it. getpid() there is
+// the parent's, so a child naming that pid as the group asks for a group of its own.
+int Sysdeps<SetPgid>::operator()(pid_t pid, pid_t pgid) {
+    ensure_handles();
+    if (pid < 0 || pgid < 0)
+        return EINVAL;
+    const pid_t self = self_info().pid;
+
+    if (vfork_child_active() && (pid == 0 || pid == self)) {
+        if (pgid == self)
+            pgid = 0;
+        if (pgid) {
+            groups_lock.lock();
+            HandleID group;
+            int error = find_group_locked(pgid, &group);
+            groups_lock.unlock();
+            if (error)
+                return EPERM;
+        }
+        pending_pgids[vfork_level()] = pgid;
+        return 0;
+    }
+
+    groups_lock.lock();
+    children_lock.lock();
+    HandleID process = g_self_handle;
+    Child *child = nullptr;
+    if (pid != 0 && pid != self) {
+        for (size_t i = 0; i < child_count; i++) {
+            if (children[i].pid == pid && children[i].handle != HANDLE_NONE) {
+                child = &children[i];
+                process = child->handle;
+                break;
+            }
+        }
+        if (!child) {
+            children_lock.unlock();
+            groups_lock.unlock();
+            return ESRCH;
+        }
+    }
+    const pid_t target = child ? pid : self;
+    if (!pgid)
+        pgid = target;
+
+    // a new group only for the process that will lead it
+    HandleID group;
+    bool fresh = false;
+    int error = find_group_locked(pgid, &group);
+    if (error && pgid == target) {
+        error = create_group(&group);
+        fresh = !error;
+    } else if (error) {
+        error = EPERM;
+    }
+    if (!error)
+        error = assign_group(group, process);
+    if (!error && child)
+        child->pgid = pgid;
+    if (fresh) {
+        if (error)
+            sys_close(group);
+        else
+            remember_group_locked(pgid, group);
+    }
+    children_lock.unlock();
+    groups_lock.unlock();
+    return error;
+}
+
+int Sysdeps<GetPgid>::operator()(pid_t pid, pid_t *pgid) {
+    ensure_handles();
+    if (pid < 0)
+        return ESRCH;
+    const pid_t self = self_info().pid;
+    if (pid == 0 || pid == self) {
+        *pgid = own_pgid();
+        return 0;
+    }
+    const pid_t own = own_pgid();
+    int error = ESRCH;
+    children_lock.lock();
+    for (size_t i = 0; i < child_count; i++) {
+        if (children[i].pid == pid) {
+            *pgid = children[i].pgid ? children[i].pgid : own;
+            error = 0;
+            break;
+        }
+    }
+    children_lock.unlock();
+    return error;
+}
+
+// No sessions: a session is its process group.
+int Sysdeps<GetSid>::operator()(pid_t pid, pid_t *sid) {
+    return Sysdeps<GetPgid>{}(pid, sid);
+}
+
+int Sysdeps<SetSid>::operator()(pid_t *sid) {
+    ensure_handles();
+    const pid_t self = self_info().pid;
+    if (!vfork_child_active() && own_pgid() == self)
+        return EPERM;
+    if (int error = Sysdeps<SetPgid>{}(0, 0))
+        return error;
+    *sid = self;
+    return 0;
+}
+
+// The terminal keeps no foreground group yet: Gloam's is whichever Dusk job holds the
+// keyboard. These keep what this process set, so a shell's own job control agrees with itself.
+int Sysdeps<Tcgetpgrp>::operator()(int fd, pid_t *pgrp) {
+    if (int error = Sysdeps<Isatty>{}(fd))
+        return error;
+    *pgrp = __atomic_load_n(&tty_pgrp, __ATOMIC_RELAXED);
+    if (!*pgrp)
+        *pgrp = own_pgid();
+    return 0;
+}
+
+int Sysdeps<Tcsetpgrp>::operator()(int fd, pid_t pgrp) {
+    if (int error = Sysdeps<Isatty>{}(fd))
+        return error;
+    if (pgrp <= 0)
+        return EINVAL;
+    groups_lock.lock();
+    HandleID group;
+    int error = find_group_locked(pgrp, &group);
+    groups_lock.unlock();
+    if (error)
+        return EPERM;
+    __atomic_store_n(&tty_pgrp, pgrp, __ATOMIC_RELAXED);
+    return 0;
 }
 
 // Fixed facts until something enforces limits: the loader's main stack, the fd table's

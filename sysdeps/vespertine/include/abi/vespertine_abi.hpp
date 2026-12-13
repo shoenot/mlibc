@@ -73,7 +73,15 @@ constexpr static const uint8_t NAMESPACE_BINDING_SLOT = 3;
 constexpr static const uint8_t NAMESPACE_BINDING_DIRECTORY = 4;
 
 // Native process-control requests (vespertine_abi::ProcSignal).
-enum class ProcSignal : uint32_t { Kill = 1, Interrupt = 2, Terminate = 3 };
+enum class ProcSignal : uint32_t {
+    Kill = 1,
+    Interrupt = 2,
+    Terminate = 3,
+    Hangup = 4,
+    Quit = 5,
+    ChildExited = 6,
+    WindowChanged = 7,
+};
 
 constexpr uint32_t PROC_FAULT_PAGE = 1;
 constexpr uint32_t PROC_FAULT_GENERAL_PROTECTION = 2;
@@ -109,6 +117,7 @@ struct ProcessInitPackage {
     uintptr_t startup_len;
     // receiver for the signals Execute's caught set claimed, or HANDLE_NONE
     HandleID notifications_handle;
+    HandleID task_group_handle;
 };
 
 // Where the kernel places a new process's standard handles.
@@ -148,6 +157,7 @@ enum class SysError : size_t {
     TypeMismatch = 39,
     TextBusy = 40,
     UnknownSyscall = 41,
+    NotExecutable = 42,
     ThreadSpawnFail = 50,
 };
 
@@ -241,6 +251,8 @@ struct LocalOp {
     LocalOp_GetMonotonicTime,
     LocalOp_GetRealTime,
     LocalOp_Sleep,
+    LocalOp_GetRandom,
+    LocalOp_CreateTaskGroup,
   };
 
   struct LocalOp_CreatePortal_Body {
@@ -257,11 +269,17 @@ struct LocalOp {
     uintptr_t ns;
   };
 
+  struct LocalOp_GetRandom_Body {
+    uintptr_t buffer_ptr;
+    uintptr_t len;
+  };
+
   Tag tag;
   union {
     LocalOp_CreatePortal_Body create_portal;
     LocalOp_GetRealTime_Body get_real_time;
     LocalOp_Sleep_Body sleep;
+    LocalOp_GetRandom_Body get_random;
   };
 };
 
@@ -746,6 +764,8 @@ struct ProcManOp {
     // opaque to the kernel: copied to the child, which finds it in its ProcessInitPackage
     uintptr_t startup_ptr;
     uintptr_t startup_len;
+    HandleID task_group;
+    uint64_t caught;
   };
 
   struct ProcManOp_List_Body {
@@ -969,6 +989,46 @@ struct IoQueueOp {
   };
 };
 
+struct TaskGroupOp {
+  enum class Tag {
+    TaskGroupOp_Signal,
+    TaskGroupOp_Terminate,
+    TaskGroupOp_Assign,
+    TaskGroupOp_GetInfo,
+  };
+
+  struct TaskGroupOp_Signal_Body {
+    uint32_t code;
+  };
+
+  struct TaskGroupOp_Terminate_Body {
+    uint32_t reason;
+  };
+
+  struct TaskGroupOp_Assign_Body {
+    HandleID process;
+  };
+
+  struct TaskGroupOp_GetInfo_Body {
+    uintptr_t info_ptr;
+  };
+
+  Tag tag;
+  union {
+    TaskGroupOp_Signal_Body signal;
+    TaskGroupOp_Terminate_Body terminate;
+    TaskGroupOp_Assign_Body assign;
+    TaskGroupOp_GetInfo_Body get_info;
+  };
+};
+
+struct TaskGroupInfo {
+  uintptr_t id;
+  // pid of the first process to join; the group's pgid
+  uintptr_t leader;
+  uintptr_t members;
+};
+
 struct SysInfoSnapshot {
     uint32_t abi_version;
     uint32_t struct_size;
@@ -1068,6 +1128,7 @@ struct Invocation {
     Invocation_IoQueue,
     Invocation_SetEvent,
     Invocation_Volume,
+    Invocation_TaskGroup,
   };
 
   struct Invocation_Local_Body {
@@ -1138,6 +1199,10 @@ struct Invocation {
     VolumeOp _0;
   };
 
+  struct Invocation_TaskGroup_Body {
+    TaskGroupOp _0;
+  };
+
   Tag tag;
   union {
     Invocation_Local_Body local;
@@ -1157,6 +1222,7 @@ struct Invocation {
     Invocation_IoQueue_Body io_queue;
     Invocation_SetEvent_Body set_event;
     Invocation_Volume_Body volume;
+    Invocation_TaskGroup_Body task_group;
   };
 };
 
@@ -1179,7 +1245,7 @@ struct WinSize {
 };
 
 // Keep these in sync with os/lib/vespertine-abi (wire.rs decodes by these offsets).
-static_assert(sizeof(Invocation) == 192); // INVOCATION_WIRE_LEN
+static_assert(sizeof(Invocation) == 208); // INVOCATION_WIRE_LEN
 
 static_assert(sizeof(CapabilityGrant) == 24);
 static_assert(offsetof(CapabilityGrant, rights) == 8);
@@ -1199,7 +1265,8 @@ static_assert(offsetof(ProcessInitPackage, cwd_descendant_rights) == 99);
 static_assert(offsetof(ProcessInitPackage, startup_ptr) == 104);
 static_assert(offsetof(ProcessInitPackage, startup_len) == 112);
 static_assert(offsetof(ProcessInitPackage, notifications_handle) == 120);
-static_assert(sizeof(ProcessInitPackage) == 128);
+static_assert(offsetof(ProcessInitPackage, task_group_handle) == 128);
+static_assert(sizeof(ProcessInitPackage) == 136);
 
 static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Local) == 0);
 static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_MemPool) == 9);
@@ -1207,11 +1274,17 @@ static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Socket) == 10);
 static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Portal) == 11);
 static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_SetEvent) == 15);
 static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_Volume) == 16);
+static_assert(static_cast<unsigned>(Invocation::Tag::Invocation_TaskGroup) == 17);
 static_assert(offsetof(Invocation, local) == 8);
 static_assert(offsetof(Invocation, proc) == 8);
 static_assert(offsetof(Invocation, set_event) == 8);
 
 static_assert(static_cast<unsigned>(LocalOp::Tag::LocalOp_Sleep) == 6);
+static_assert(static_cast<unsigned>(LocalOp::Tag::LocalOp_CreateTaskGroup) == 8);
+static_assert(offsetof(TaskGroupOp, signal) == 8);
+static_assert(offsetof(TaskGroupOp, assign) == 8);
+static_assert(sizeof(TaskGroupInfo) == 24);
+static_assert(offsetof(TaskGroupInfo, leader) == 8);
 static_assert(offsetof(LocalOp, get_real_time) == 8);
 static_assert(offsetof(LocalOp::LocalOp_CreatePortal_Body, max_rights) == 8);
 
@@ -1253,7 +1326,7 @@ static_assert(offsetof(NotificationOp, set_mask) == 8);
 static_assert(static_cast<unsigned>(ProcTermReason::Aborted) == 5);
 static_assert(static_cast<unsigned>(ThreadOp::ThreadOp_Join) == 1);
 
-static_assert(sizeof(ProcManOp) == 184);
+static_assert(sizeof(ProcManOp) == 200);
 static_assert(offsetof(ProcManOp, spawn) == 8);
 static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, root_rights) == 32);
 static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, root_descendant_rights) == 33);
@@ -1272,6 +1345,8 @@ static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, pool) == 144);
 static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, interpreter) == 152);
 static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, startup_ptr) == 160);
 static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, startup_len) == 168);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, task_group) == 176);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, caught) == 184);
 static_assert(offsetof(ProcManOp::ProcManOp_List_Body, sink) == 16);
 
 static_assert(offsetof(SocketOp::SocketOp_PublishPacket_Body, display_ptr) == 8);

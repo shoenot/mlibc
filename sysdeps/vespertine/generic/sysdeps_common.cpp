@@ -44,6 +44,7 @@ int map_error(SysError err) {
         case SysError::BrokenPipe:              return EPIPE;
         case SysError::TypeMismatch:            return EINVAL;
         case SysError::TextBusy:                return ETXTBSY;
+        case SysError::NotExecutable:           return ENOEXEC;
         default:                                return EIO;
     }
 }

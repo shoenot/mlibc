@@ -94,11 +94,17 @@ bool pipeline_write(int fd, const void *buf, size_t count,
 bool pipeline_stat(int fd, struct stat *out);
 
 int signal_child(pid_t pid, const ProcSignal *kind);
+// pgid 0 is our own group; a null kind only checks that the group exists
+int signal_group(pid_t pgid, const ProcSignal *kind);
 
 // vfork (sysdeps_vfork.cpp). The child runs on the parent's thread until it execs or
 // exits; these let the rest of the sysdeps tell the two apart.
 bool vfork_child_active();
 bool vfork_holds_cwd(HandleID handle);
+// the running vfork child's nesting depth less one, on the thread that runs it
+size_t vfork_level();
+// forgets the group a vfork child at this level chose with setpgid
+void vfork_reset_pgid(size_t level);
 [[noreturn]] void vfork_child_exec(pid_t pid);
 [[noreturn]] void vfork_child_exit(int wait_status);
 

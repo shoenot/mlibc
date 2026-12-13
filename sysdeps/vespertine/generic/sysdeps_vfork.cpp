@@ -15,6 +15,7 @@
 //
 // Differences from a real vfork child:
 //  - getpid() returns the parent's pid; the child has no process until it execs.
+//  - setpgid in the child takes effect when it execs: its spawn joins the group.
 //  - Other threads see the child's fd table and cwd while it runs. They can't change
 //    the fd table (it's locked until the child finishes) but lock-free readers, such as
 //    read() and write() on an fd, act on the child's table.
@@ -135,6 +136,7 @@ extern "C" VforkContext *__mlibc_vfork_begin() {
     mlibc::g_saved_cwds[level] = g_cwd_handle;
     mlibc::g_saved_umasks[level] = g_umask;
     mlibc::vfork_save_signals(level);
+    mlibc::vfork_reset_pgid(level);
     return &mlibc::g_contexts[level];
 }
 
@@ -169,6 +171,10 @@ namespace {
 bool vfork_child_active() {
     unsigned int owner = __atomic_load_n(&g_owner, __ATOMIC_ACQUIRE);
     return owner && owner == this_tid();
+}
+
+size_t vfork_level() {
+    return g_depth - 1;
 }
 
 bool vfork_in_progress() {
