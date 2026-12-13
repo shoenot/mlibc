@@ -31,6 +31,7 @@ struct VespertineSysdepTags :
     Pselect,
     GetItimer,
     SetItimer,
+    GetEntropy,
     Sigaltstack,
     Sysconf,
     GetRlimit,

@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <mlibc/arch-defs.hpp>
 #include "sysdeps_shared.hpp"
+#include "vespertine/system.h"
 
 namespace mlibc {
 
@@ -99,6 +100,13 @@ int Sysdeps<Sysconf>::operator()(int num, long *ret) {
         default:
             return EINVAL;
     }
+}
+
+int Sysdeps<GetEntropy>::operator()(void *buffer, size_t length) {
+    vespertine_status_t status = vespertine_get_random(buffer, length);
+    if (status != VESPERTINE_OK)
+        return map_error(static_cast<SysError>(status));
+    return 0;
 }
 
 } // namespace mlibc
