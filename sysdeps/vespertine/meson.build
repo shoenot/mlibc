@@ -34,7 +34,6 @@ libc_sources += files(
     'generic/sysdeps_system.cpp',
     'generic/sysdeps_signal.cpp',
     'generic/sysdeps_vfork.cpp',
-    'generic/bsd_compat.cpp'
 )
 libc_include_dirs += inc
 
