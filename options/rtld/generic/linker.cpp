@@ -1498,7 +1498,7 @@ Tcb *allocateTcb() {
 
 	Tcb *tcb_ptr = new ((char *)tcbAddress) Tcb;
 	tcb_ptr->selfPointer = tcb_ptr;
-#ifdef __vespertine__
+#ifdef __Vespertine__
 	tcb_ptr->tlsAllocation = reinterpret_cast<void *>(allocation);
 	tcb_ptr->tlsAllocationSize = allocSize;
 #endif

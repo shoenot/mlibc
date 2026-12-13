@@ -142,7 +142,7 @@ struct Tcb {
 
 	CxaThreadExitHandler *cxaThreadExitHandlers;
 
-#ifdef __vespertine__
+#ifdef __Vespertine__
 	void *tlsAllocation;
 	size_t tlsAllocationSize;
 	uintptr_t managedHandle;

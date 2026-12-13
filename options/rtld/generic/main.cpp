@@ -234,7 +234,7 @@ extern "C" [[ gnu::visibility("default") ]] void *__rtld_allocateTcb() {
 	return tcb;
 }
 
-#ifdef __vespertine__
+#ifdef __Vespertine__
 extern "C" [[gnu::visibility("default")]] void __rtld_releaseTcb(Tcb *tcb) {
 	auto &allocator = getLdsoAllocator();
 	auto allocation = tcb->tlsAllocation;
