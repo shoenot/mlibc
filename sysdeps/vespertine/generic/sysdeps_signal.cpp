@@ -70,11 +70,18 @@ uint64_t from_native(uint64_t native) {
 }
 
 FutexLock g_lock;
-// Counts handlers that have finished; sigsuspend waits for it to move.
-uint32_t g_handled;
+Tcb *threads;
+uint64_t nextWaitId;
+
+void link_locked(Tcb *thread) {
+    if (!thread->signalRegistered) {
+        thread->signalNext = threads;
+        threads = thread;
+        thread->signalRegistered = true;
+    }
+}
 struct sigaction g_actions[MAX_SIGNAL + 1];
-// Process-wide until EINTR needs a target thread; pthread_sigmask lands here too.
-uint64_t g_blocked;
+// Process-directed signals for which no application thread is eligible.
 uint64_t g_pending;
 HandleID g_receiver = HANDLE_NONE;
 uint64_t g_native_caught;
@@ -86,6 +93,7 @@ unsigned int g_vfork_owner;
 struct sigaction g_parent_actions[VFORK_DEPTH_MAX][MAX_SIGNAL + 1];
 uint64_t g_parent_blocked[VFORK_DEPTH_MAX];
 uint64_t g_parent_pending[VFORK_DEPTH_MAX];
+uint64_t parentThreadPending[VFORK_DEPTH_MAX];
 uint64_t g_vfork_deferred;
 
 bool is_default(const struct sigaction &action) { return action.sa_handler == SIG_DFL; }
@@ -119,14 +127,16 @@ void to_sigset(uint64_t mask, sigset_t *set) {
 // Signals we must see instead of the default action: caught or ignored ones, and blocked
 // ones (which wait in g_pending). Only those with a native kind reach the kernel.
 uint64_t wanted_locked() {
-    uint64_t mask = g_blocked;
+    uint64_t mask = 0;
+    for (auto *t = threads; t; t = t->signalNext)
+        mask |= t->signalMask | t->savedWaitMasks;
     for (int sig = 1; sig <= MAX_SIGNAL; sig++)
         if (!is_default(g_actions[sig]))
             mask |= bit(sig);
     return mask & ~UNCATCHABLE;
 }
 
-void deliver(uint64_t signals);
+int deliver(uint64_t signals, int tid = -1);
 
 void *signal_thread(void *arg) {
     auto receiver = reinterpret_cast<HandleID>(arg);
@@ -248,17 +258,6 @@ int send_native(HandleID process, ProcSignal kind) {
 enum class Action { Nothing, Handle, Default };
 
 Action classify_locked(int sig, struct sigaction *handler) {
-    // The parent is suspended while a vfork child runs; its signals wait for it.
-    if (g_vfork_owner && g_vfork_owner != this_tid()) {
-        g_vfork_deferred |= bit(sig);
-        return Action::Nothing;
-    }
-
-    if (g_blocked & bit(sig)) {
-        g_pending |= bit(sig);
-        return Action::Nothing;
-    }
-
     struct sigaction &action = g_actions[sig];
     if (action.sa_handler == SIG_IGN)
         return Action::Nothing;
@@ -285,28 +284,68 @@ void run_handler(int sig, const struct sigaction &action) {
 }
 
 // Delivers on the calling thread, outside the lock, so handlers may call sigaction/sigprocmask.
-void deliver(uint64_t signals) {
+int deliver(uint64_t signals, int tid) {
     for (int sig = 1; sig <= MAX_SIGNAL; sig++) {
         if (!(signals & bit(sig)))
             continue;
-
+        uint64_t waitId = 0;
         struct sigaction handler;
         Action action;
         {
             frg::unique_lock<FutexLock> guard{g_lock};
+            if (g_vfork_owner && g_vfork_owner != this_tid() && tid < 0) {
+                g_vfork_deferred |= bit(sig);
+                continue;
+            }
+            Tcb *target = nullptr;
+            for (auto *t = threads; t; t = t->signalNext) {
+                if (tid >= 0) {
+                    if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) != tid)
+                        continue;
+                } else if ((t->signalMask & bit(sig)) ||
+                           (g_vfork_owner && t != get_current_tcb())) {
+                    continue;
+                }
+                target = t;
+                if (tid >= 0 || t->signalWaitId)
+                    break;
+            }
+            if (!target && tid >= 0)
+                return ESRCH;
+            if (g_actions[sig].sa_handler == SIG_IGN)
+                continue;
+            if (!target) {
+                g_pending |= bit(sig);
+                continue;
+            }
+            if (target->signalMask & bit(sig)) {
+                target->signalPending |= bit(sig);
+                continue;
+            }
+            waitId = target->signalWaitId;
             action = classify_locked(sig, &handler);
         }
-
         if (action == Action::Handle) {
             run_handler(sig, handler);
-            __atomic_fetch_add(&g_handled, 1, __ATOMIC_RELEASE);
-            ::sys_futex_wake(reinterpret_cast<uintptr_t>(&g_handled), SIZE_MAX);
+            if (waitId) {
+                frg::unique_lock<FutexLock> guard{g_lock};
+                for (auto *t = threads; t; t = t->signalNext) {
+                    if (t->signalWaitId != waitId)
+                        continue;
+                    Invocation inv{};
+                    inv.tag = Invocation::Tag::Invocation_SetEvent;
+                    inv.set_event.signals = Signal::USER_0;
+                    __ensure(sys_invoke(t->signalWaitEvent, &inv).error == SysError::Success);
+                    break;
+                }
+            }
         } else if (action == Action::Default)
             die_by(sig);
     }
+    return 0;
 }
 
-int signal_self(int sig) {
+int signal_self(int sig, int tid = -1) {
     if (sig < 0 || sig > MAX_SIGNAL)
         return EINVAL;
     if (sig == 0)
@@ -316,8 +355,7 @@ int signal_self(int sig) {
             vfork_child_exit(SIGKILL);
         return send_native(g_self_handle, ProcSignal::Kill);
     }
-    deliver(bit(sig));
-    return 0;
+    return deliver(bit(sig), tid);
 }
 
 // Handlers run on the signal thread or on the thread that raised the signal, never on an
@@ -428,12 +466,39 @@ bool valid_timeval(const struct timeval &tv) {
 
 } // namespace
 
+void register_signal_thread(Tcb *child, void *entry) {
+    // Receiver creation already holds g_lock. Internal workers are never targets.
+    if (entry == reinterpret_cast<void *>(signal_thread) || entry == reinterpret_cast<void *>(timer_thread))
+        return;
+    frg::unique_lock<FutexLock> guard{g_lock};
+    auto *parent = get_current_tcb();
+    link_locked(parent);
+    child->signalMask = parent->signalMask;
+    link_locked(child);
+}
+
+void unregister_signal_thread(Tcb *thread) {
+    frg::unique_lock<FutexLock> guard{g_lock};
+    for (auto **p = &threads; *p; p = &(*p)->signalNext) {
+        if (*p == thread) {
+            *p = thread->signalNext;
+            thread->signalRegistered = false;
+            if (thread->signalWaitEvent)
+                sys_close(thread->signalWaitEvent);
+            sync_native_locked(wanted_locked());
+            break;
+        }
+    }
+}
+
 // A vfork child starts with the parent's dispositions and mask but nothing pending.
 void vfork_save_signals(size_t level) {
     frg::unique_lock<FutexLock> guard{g_lock};
     for (int sig = 0; sig <= MAX_SIGNAL; sig++)
         g_parent_actions[level][sig] = g_actions[sig];
-    g_parent_blocked[level] = g_blocked;
+    g_parent_blocked[level] = get_current_tcb()->signalMask;
+    parentThreadPending[level] = get_current_tcb()->signalPending;
+    get_current_tcb()->signalPending = 0;
     g_parent_pending[level] = g_pending;
     g_pending = 0;
     if (level == 0) {
@@ -447,8 +512,9 @@ uint64_t vfork_restore_signals(size_t level) {
     frg::unique_lock<FutexLock> guard{g_lock};
     for (int sig = 0; sig <= MAX_SIGNAL; sig++)
         g_actions[sig] = g_parent_actions[level][sig];
-    g_blocked = g_parent_blocked[level];
+    get_current_tcb()->signalMask = g_parent_blocked[level];
     g_pending = g_parent_pending[level];
+    get_current_tcb()->signalPending = parentThreadPending[level];
     // back in an outer vfork child: the process's signals keep waiting
     if (level)
         return 0;
@@ -469,9 +535,9 @@ void capture_startup_signals(PosixStartup *out, const sigset_t *mask, const sigs
     for (int sig = 1; sig <= MAX_SIGNAL; sig++)
         if (g_actions[sig].sa_handler == SIG_IGN)
             ignored |= bit(sig);
-    out->blocked = mask ? from_sigset(mask) : g_blocked;
+    out->blocked = mask ? from_sigset(mask) : get_current_tcb()->signalMask;
     out->ignored = ignored & ~reset_bits & ~UNCATCHABLE;
-    out->pending = g_pending;
+    out->pending = g_pending | get_current_tcb()->signalPending;
 }
 
 uint64_t startup_native_caught(const PosixStartup &startup) {
@@ -481,6 +547,7 @@ uint64_t startup_native_caught(const PosixStartup &startup) {
 
 void restore_startup_signals(const PosixStartup *startup, HandleID receiver) {
     frg::unique_lock<FutexLock> guard{g_lock};
+    link_locked(get_current_tcb());
     if (startup) {
         for (int sig = 1; sig <= MAX_SIGNAL; sig++) {
             if (startup->ignored & bit(sig) & ~UNCATCHABLE) {
@@ -488,8 +555,8 @@ void restore_startup_signals(const PosixStartup *startup, HandleID receiver) {
                 g_actions[sig].sa_handler = SIG_IGN;
             }
         }
-        g_blocked = startup->blocked & ~UNCATCHABLE;
-        g_pending = startup->pending & g_blocked;
+        get_current_tcb()->signalMask = startup->blocked & ~UNCATCHABLE;
+        g_pending = startup->pending & get_current_tcb()->signalMask;
     }
 
     const uint64_t native = to_native(wanted_locked());
@@ -528,8 +595,11 @@ int Sysdeps<Sigaction>::operator()(int sig, const struct sigaction *action, stru
         g_actions[sig] = previous;
         return error;
     }
-    if (action->sa_handler == SIG_IGN)
+    if (action->sa_handler == SIG_IGN) {
         g_pending &= ~bit(sig);
+        for (auto *t = threads; t; t = t->signalNext)
+            t->signalPending &= ~bit(sig);
+    }
     return 0;
 }
 
@@ -541,71 +611,122 @@ int Sysdeps<Sigprocmask>::operator()(int how, const sigset_t *set, sigset_t *old
         // set and old_set may alias, so read set first.
         uint64_t mask = set ? from_sigset(set) : 0;
         if (old_set)
-            to_sigset(g_blocked, old_set);
+            to_sigset(get_current_tcb()->signalMask, old_set);
         if (!set)
             return 0;
 
         uint64_t blocked;
         switch (how) {
-        case SIG_BLOCK: blocked = g_blocked | mask; break;
-        case SIG_UNBLOCK: blocked = g_blocked & ~mask; break;
+        case SIG_BLOCK: blocked = get_current_tcb()->signalMask | mask; break;
+        case SIG_UNBLOCK: blocked = get_current_tcb()->signalMask & ~mask; break;
         case SIG_SETMASK: blocked = mask; break;
         default: return EINVAL;
         }
 
-        uint64_t previous = g_blocked;
-        g_blocked = blocked;
+        uint64_t previous = get_current_tcb()->signalMask;
+        get_current_tcb()->signalMask = blocked;
         if (int error = sync_native_locked(wanted_locked())) {
-            g_blocked = previous;
+            get_current_tcb()->signalMask = previous;
             return error;
         }
 
-        ready = g_pending & ~g_blocked;
+        ready = (g_pending | get_current_tcb()->signalPending) & ~get_current_tcb()->signalMask;
         g_pending &= ~ready;
+        get_current_tcb()->signalPending &= ~ready;
     }
 
     // POSIX: a newly unblocked pending signal is delivered before sigprocmask returns.
-    deliver(ready);
+    deliver(ready, this_tid());
     return 0;
 }
 
-// No thread needs interrupting: handlers run on the signal thread, or on the thread whose
-// sigprocmask unblocked them. So sigsuspend swaps the mask and sleeps until a handler has
-// run. A handler that finishes between reading g_handled and the swap also ends the wait,
-// which at worst is an early EINTR; callers loop on their condition anyway.
-int Sysdeps<Sigsuspend>::operator()(const sigset_t *set) {
-    if (!set)
-        return EFAULT;
+int begin_signal_wait(SignalWait &w, const sigset_t *mask) {
     ensure_handles();
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_Local;
+    inv.local._0.tag = LocalOp::Tag::LocalOp_CreateEvent;
+    auto result = sys_invoke(HANDLE_LOCAL, &inv);
+    if (result.error != SysError::Success)
+        return map_error(result.error);
+    w.event = static_cast<HandleID>(result.value);
+    uint64_t ready;
+    {
+        frg::unique_lock<FutexLock> guard{g_lock};
+        auto *t = get_current_tcb();
+        w.previousMask = t->signalMask;
+        w.previousSavedMasks = t->savedWaitMasks;
+        t->savedWaitMasks |= w.previousMask;
+        if (mask)
+            t->signalMask = from_sigset(mask);
+        if (int error = sync_native_locked(wanted_locked())) {
+            t->signalMask = w.previousMask;
+            t->savedWaitMasks = w.previousSavedMasks;
+            sys_close(w.event);
+            return error;
+        }
+        w.previousWait = t->signalWaitId;
+        w.previousEvent = t->signalWaitEvent;
+        t->signalWaitId = ++nextWaitId;
+        t->signalWaitEvent = w.event;
+        ready = (g_pending | t->signalPending) & ~t->signalMask;
+        g_pending &= ~ready;
+        t->signalPending &= ~ready;
+    }
+    deliver(ready, this_tid());
+    return 0;
+}
 
-    const uint32_t seen = __atomic_load_n(&g_handled, __ATOMIC_ACQUIRE);
-    sigset_t old;
-    // Delivers anything the new mask unblocks before returning, which moves g_handled.
-    if (int error = Sysdeps<Sigprocmask>()(SIG_SETMASK, set, &old))
-        return error;
-    while (__atomic_load_n(&g_handled, __ATOMIC_ACQUIRE) == seen)
-        ::sys_futex_wait(reinterpret_cast<uintptr_t>(&g_handled), seen);
-    Sysdeps<Sigprocmask>()(SIG_SETMASK, &old, nullptr);
-    return EINTR;
+void end_signal_wait(SignalWait &w) {
+    uint64_t ready;
+    {
+        frg::unique_lock<FutexLock> guard{g_lock};
+        auto *t = get_current_tcb();
+        t->signalWaitEvent = w.previousEvent;
+        t->savedWaitMasks = w.previousSavedMasks;
+        t->signalWaitId = w.previousWait;
+        t->signalMask = w.previousMask;
+        // The old mask stayed in the native claim while waiting. If narrowing
+        // the claim fails, the receiver can still dispatch its safe superset.
+        sync_native_locked(wanted_locked());
+        ready = (g_pending | t->signalPending) & ~t->signalMask;
+        g_pending &= ~ready;
+        t->signalPending &= ~ready;
+    }
+    sys_close(w.event);
+    deliver(ready, this_tid());
+}
+
+int Sysdeps<Sigsuspend>::operator()(const sigset_t *mask) {
+    if (!mask)
+        return EFAULT;
+    int unused;
+    return Sysdeps<Ppoll>()(nullptr, 0, nullptr, mask, &unused);
 }
 
 int Sysdeps<Pause>::operator()() {
-    sigset_t mask;
-    if (int error = Sysdeps<Sigprocmask>()(SIG_BLOCK, nullptr, &mask))
-        return error;
-    return Sysdeps<Sigsuspend>()(&mask);
+    int unused;
+    return Sysdeps<Ppoll>()(nullptr, 0, nullptr, nullptr, &unused);
 }
 
 int Sysdeps<Sigpending>::operator()(sigset_t *set) {
     frg::unique_lock<FutexLock> guard{g_lock};
-    to_sigset(g_pending, set);
+    to_sigset(g_pending | get_current_tcb()->signalPending, set);
     return 0;
 }
 
-int Sysdeps<Tgkill>::operator()(int, int, int sig) {
-    // Only raise() reaches this; per-thread delivery comes with EINTR.
+int Sysdeps<Tgkill>::operator()(int pid, int tid, int sig) {
     ensure_handles();
-    return signal_self(sig);
+    if (pid != Sysdeps<GetPid>{}() || tid <= 0)
+        return ESRCH;
+    {
+        frg::unique_lock<FutexLock> guard{g_lock};
+        auto *t = threads;
+        while (t && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) != tid)
+            t = t->signalNext;
+        if (!t)
+            return ESRCH;
+    }
+    return signal_self(sig, tid);
 }
 
 int Sysdeps<Kill>::operator()(pid_t pid, int sig) {

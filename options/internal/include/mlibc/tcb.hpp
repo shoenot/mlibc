@@ -149,6 +149,13 @@ struct Tcb {
 	unsigned managedExitState;
 	void *managedEntry;
 	void *managedArg;
+	Tcb *signalNext = nullptr;
+	bool signalRegistered = false;
+	uint64_t signalMask = 0;
+	uint64_t signalPending = 0;
+	uint64_t signalWaitId = 0;
+	uintptr_t signalWaitEvent = 0;
+	uint64_t savedWaitMasks = 0;
 #endif
 
 	inline void invokeThreadFunc(void *entry, void *user_arg) {

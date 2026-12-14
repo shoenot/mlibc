@@ -91,7 +91,7 @@ int wait_poll_handles(WaitItem *items, size_t count, bool timed, size_t deadline
     return map_error(sys_invoke(g_self_handle, &inv).error);
 }
 
-int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int *num_events) {
+static int poll_until(struct pollfd *fds, nfds_t count, bool timed, size_t deadline, HandleID event, int *num_events) {
     ensure_handles();
     if (count > g_fd_table.capacity)
         return EINVAL;
@@ -99,13 +99,6 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
         return EFAULT;
 
     *num_events = 0;
-    size_t deadline = 0;
-    if (timeout > 0) {
-        if (int error = monotonic_ns(deadline))
-            return error;
-        deadline += static_cast<size_t>(timeout) * 1000000;
-    }
-
     PollPins pins{{}, count};
     for (size_t i = 0; i < count; ++i) {
         if (fds[i].fd >= 0)
@@ -161,6 +154,7 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
             slots[i] = waits.add(pin.handle, signals);
         }
 
+        size_t signal_slot = event ? waits.add(event, Signal::USER_0) : NO_SLOT;
         // More distinct handles than one kernel wait can hold.
         if (waits.full)
             return ENOMEM;
@@ -169,6 +163,9 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
             if (int error = waits.snapshot())
                 return error;
         }
+
+        if (event && (waits.items[signal_slot].pending.bits & Signal::USER_0))
+            return EINTR;
 
         for (size_t i = 0; i < count; ++i) {
             auto &fd = fds[i];
@@ -187,17 +184,17 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
 
         if (*num_events)
             return 0;
-        if (timeout == 0) {
+        if (timed && !deadline) {
             if (!retry || retried_immediately)
                 return 0;
             retried_immediately = true;
             continue;
         }
-        if (!waits.count && timeout < 0)
+        if (!waits.count && !timed)
             return wait_forever_without_fds();
 
 
-        if (timeout > 0) {
+        if (timed) {
             size_t now;
             if (int error = monotonic_ns(now))
                 return error;
@@ -206,9 +203,48 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
         }
         if (retry)
             continue;
-        if (int error = wait_poll_handles(waits.items, waits.count, timeout > 0, deadline))
+        if (int error = wait_poll_handles(waits.items, waits.count, timed, deadline))
             return error;
     }
+}
+
+static int deadline_after(size_t seconds, size_t nanos, size_t &deadline) {
+    if (!seconds && !nanos)
+        return 0;
+    size_t now;
+    if (int error = monotonic_ns(now))
+        return error;
+    if (__builtin_mul_overflow(seconds, size_t{1000000000}, &deadline) ||
+        __builtin_add_overflow(deadline, nanos, &deadline) ||
+        __builtin_add_overflow(deadline, now, &deadline))
+        deadline = SIZE_MAX;
+    return 0;
+}
+
+int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int ms, int *num_events) {
+    size_t deadline = 0;
+    if (ms > 0) {
+        if (int error = deadline_after(ms / 1000, (ms % 1000) * 1000000, deadline))
+            return error;
+    }
+    return poll_until(fds, count, ms >= 0, deadline, 0, num_events);
+}
+
+int Sysdeps<Ppoll>::operator()(struct pollfd *fds, nfds_t count, const timespec *timeout,
+        const sigset_t *mask, int *num_events) {
+    size_t deadline = 0;
+    if (timeout) {
+        if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000)
+            return EINVAL;
+        if (int error = deadline_after(timeout->tv_sec, timeout->tv_nsec, deadline))
+            return error;
+    }
+    SignalWait wait{};
+    if (int error = begin_signal_wait(wait, mask))
+        return error;
+    int error = poll_until(fds, count, timeout != nullptr, deadline, wait.event, num_events);
+    end_signal_wait(wait);
+    return error;
 }
 
 int Sysdeps<Pselect>::operator()(int num_fds, fd_set *read_set, fd_set *write_set, fd_set *except_set,
@@ -230,23 +266,8 @@ int Sysdeps<Pselect>::operator()(int num_fds, fd_set *read_set, fd_set *write_se
             fds[count++] = {fd, events, 0};
     }
 
-    int ms = -1;
-    if (timeout) {
-        if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000)
-            return EINVAL;
-        long long total = timeout->tv_sec * 1000LL + (timeout->tv_nsec + 999999) / 1000000;
-        ms = total > INT_MAX ? INT_MAX : static_cast<int>(total);
-    }
-
-    sigset_t saved;
-    if (sigmask) {
-        if (int e = Sysdeps<Sigprocmask>()(SIG_SETMASK, sigmask, &saved))
-            return e;
-    }
     int ready = 0;
-    int e = Sysdeps<Poll>()(fds, count, ms, &ready);
-    if (sigmask)
-        Sysdeps<Sigprocmask>()(SIG_SETMASK, &saved, nullptr);
+    int e = Sysdeps<Ppoll>()(fds, count, timeout, sigmask, &ready);
     if (e)
         return e;
 

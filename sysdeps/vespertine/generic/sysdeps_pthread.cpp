@@ -88,6 +88,7 @@ int Sysdeps<ManagedThreadCreate>::operator()(void *ptr, void *entry, void *arg,
         return EAGAIN;
     }
 
+    register_signal_thread(tcb, entry);
     tcb->managedHandle = handle;
     __atomic_store_n(tid, static_cast<int>(id.value), __ATOMIC_RELEASE);
     sys_futex_wake(reinterpret_cast<uintptr_t>(tid), 1);
@@ -128,6 +129,7 @@ int Sysdeps<ManagedThreadDetach>::operator()(void *ptr) {
 
 void Sysdeps<ThreadExit>::operator()() {
     auto tcb = get_current_tcb();
+    unregister_signal_thread(tcb);
     if (!tcb->managedHandle)
         sys_thread_terminate(0);
 

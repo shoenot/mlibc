@@ -672,7 +672,7 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
     spawn.startup_ptr = reinterpret_cast<uintptr_t>(&startup_blob);
     spawn.startup_len = startup_size();
     spawn.task_group = group.handle;
-    spawn.caught = 0;
+    spawn.caught = startup_native_caught(startup_blob);
 
     SyscallResult result = sys_invoke(procman, &inv);
     release();

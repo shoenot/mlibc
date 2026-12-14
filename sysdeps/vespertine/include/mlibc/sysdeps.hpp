@@ -30,6 +30,7 @@ struct VespertineSysdepTags :
     FutexWake,
     FutexWait,
     Poll,
+    Ppoll,
     Pselect,
     GetItimer,
     SetItimer,

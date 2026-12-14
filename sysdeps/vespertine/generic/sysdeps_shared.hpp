@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 #include <bits/ensure.h>
 
+struct Tcb;
+
 struct FdTable {
     HandleID *entries;
     size_t capacity;
@@ -48,6 +50,15 @@ inline bool is_plain_file(const struct stat &st) {
 }
 
 void ensure_handles();
+void register_signal_thread(Tcb *child, void *entry);
+void unregister_signal_thread(Tcb *thread);
+struct SignalWait {
+    HandleID event;
+    uint64_t previousMask, previousWait, previousSavedMasks;
+    HandleID previousEvent;
+};
+int begin_signal_wait(SignalWait &wait, const sigset_t *mask);
+void end_signal_wait(SignalWait &wait);
 int attach_owned_fd(int fd, HandleID handle, int flags);
 int close_fd_slot(int fd);
 int install_fd(HandleID handle, int *fd, int flags = O_RDONLY);
