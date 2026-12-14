@@ -10,11 +10,15 @@ namespace {
 constexpr short read_events = POLLIN | POLLRDNORM;
 constexpr short write_events = POLLOUT | POLLWRNORM;
 
+constexpr size_t WAIT_MANY_MAX = 64;
+constexpr size_t NO_SLOT = SIZE_MAX;
+
 struct WaitSet {
-    // Inherited input, inherited output, and the packet cursor event.
-    WaitItem items[3]{};
+    // One item per distinct handle: each fd's object, and each packet input's cursor event.
+    WaitItem items[WAIT_MANY_MAX]{};
     size_t count = 0;
-    bool invalid[3]{};
+    bool invalid[WAIT_MANY_MAX]{};
+    bool full = false;
 
     int snapshot() {
         int error = mlibc::wait_poll_handles(items, count, true, 0);
@@ -36,7 +40,10 @@ struct WaitSet {
         while (slot < count && items[slot].handle != handle)
             ++slot;
         if (slot == count) {
-            __ensure(count < sizeof(items) / sizeof(items[0]));
+            if (count == WAIT_MANY_MAX) {
+                full = true;
+                return NO_SLOT;
+            }
             items[count++].handle = handle;
         }
         items[slot].signal.bits |= signals;
@@ -109,7 +116,7 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
     for (;;) {
         WaitSet waits;
         size_t slots[STATIC_FD_BOOTSTRAP_CAP];
-        constexpr size_t no_slot = 3;
+        constexpr size_t no_slot = NO_SLOT;
         OpenDescription *probed = nullptr;
         HandleID wake = 0;
         short projected = 0;
@@ -153,6 +160,10 @@ int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int
                 signals |= Signal::WRITABLE;
             slots[i] = waits.add(pin.handle, signals);
         }
+
+        // More distinct handles than one kernel wait can hold.
+        if (waits.full)
+            return ENOMEM;
 
         if (waits.count) {
             if (int error = waits.snapshot())
