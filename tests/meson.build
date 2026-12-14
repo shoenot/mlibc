@@ -71,6 +71,10 @@ all_test_cases = [
 	'bsd/strl',
 	'bsd/sbrk',
 	'bsd/getloadavg',
+	'bsd/recallocarray',
+	'bsd/timingsafe',
+	'bsd/progname',
+	'bsd/setmode',
 	'posix/sched_setscheduler',
 	'posix/inet_ntop',
 	'posix/inet_pton',
@@ -197,6 +201,7 @@ all_test_cases = [
 	'glibc/rpmatch',
 	'glibc/strverscmp',
 	'glibc/memmem',
+	'glibc/explicit_bzero',
 	'glibc/stdio_ext',
 	'glibc/_dl_find_object',
 	'glibc/shadow',
@@ -239,6 +244,10 @@ wrapped_test_cases = [
 
 host_libc_excluded_test_cases = [
 	'bsd/strl', # These functions do not exist on Linux.
+	'bsd/recallocarray', # These functions do not exist on Linux.
+	'bsd/timingsafe', # These functions do not exist on Linux.
+	'bsd/progname', # These functions do not exist on Linux.
+	'bsd/setmode', # setmode and getmode are not in glibc.
 	'glibc/error', # These tests depend on mlibc error messages.
 	'glibc/error_at_line', # These tests depend on mlibc error messages.
 	'rtld/search-order', # See rtld/search-order/meson.build.
