@@ -5,6 +5,8 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <sys/statvfs.h>
+#include <sys/uio.h>
+#include <limits.h>
 
 namespace mlibc {
 
@@ -978,18 +980,56 @@ int Sysdeps<Ftruncate>::operator()(int fd, off_t size) {
     return map_error(result.error);
 }
 
+int Sysdeps<Truncate>::operator()(const char *path, off_t length) {
+    if (!path)
+        return EFAULT;
+    if (!*path)
+        return ENOENT;
+    if (length < 0)
+        return EINVAL;
+    ensure_handles();
+
+    HandleID handle;
+    if (int error = resolve_path(path, AccessRights::WRITE, &handle))
+        return error;
+
+    struct stat st{};
+    int error = stat_handle(handle, &st);
+    if (!error && S_ISDIR(st.st_mode))
+        error = EISDIR;
+    if (!error) {
+        Invocation inv{};
+        inv.tag = Invocation::Tag::Invocation_File;
+        inv.file._0.tag = FileOp::Tag::FileOp_Truncate;
+        inv.file._0.truncate.size = static_cast<uintptr_t>(length);
+        error = map_error(::sys_invoke(handle, &inv).error);
+    }
+    ::sys_close(handle);
+    return error;
+}
+
 int Sysdeps<Access>::operator()(const char *path, int mode) {
+    return Sysdeps<Faccessat>()(AT_FDCWD, path, mode, 0);
+}
+
+int Sysdeps<Faccessat>::operator()(int dirfd, const char *path, int mode, int flags) {
     if (!path)
         return EFAULT;
     if (mode & ~(R_OK | W_OK | X_OK))
         return EINVAL;
+    // One identity per process and no symlinks: neither flag changes the answer.
+    if (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW))
+        return EINVAL;
 
     ensure_handles();
+    HandleID start;
+    if (int error = path_start(dirfd, path, &start))
+        return error;
     AccessRights rights(0);
 
     if (mode != F_OK) {
         struct stat info {};
-        int error = Sysdeps<Stat>()(fsfd_target::path, AT_FDCWD, path, 0, &info);
+        int error = Sysdeps<Stat>()(fsfd_target::fd_path, dirfd, path, 0, &info);
         if (error)
             return error;
 
@@ -1005,7 +1045,7 @@ int Sysdeps<Access>::operator()(const char *path, int mode) {
     }
 
     HandleID handle = 0;
-    int error = resolve_path(path, rights, &handle);
+    int error = resolve_path_from(path, start, rights, &handle);
     if (error)
         return error;
 
@@ -1056,6 +1096,188 @@ int Sysdeps<Link>::operator()(const char *, const char *) {
 int Sysdeps<Linkat>::operator()(int, const char *, int, const char *, int) { 
     return EPERM; 
 }
+// Positioned I/O: FileOp Read and Write with an explicit offset leave the description's
+// cursor alone. Packet pipelines have no offsets.
+static int file_at(int fd, bool writing, uintptr_t buffer, size_t count, off_t offset, ssize_t *done) {
+    if (offset < 0)
+        return EINVAL;
+    ensure_handles();
+    HandleID handle;
+    if (int error = fd_handle(fd, &handle))
+        return error;
+    struct stat st{};
+    if (pipeline_stat(fd, &st))
+        return ESPIPE;
+
+    size_t total = 0;
+    do {
+        Invocation inv{};
+        inv.tag = Invocation::Tag::Invocation_File;
+        if (writing) {
+            inv.file._0.tag = FileOp::Tag::FileOp_Write;
+            inv.file._0.write.offset = static_cast<uintptr_t>(offset) + total;
+            inv.file._0.write.buffer_ptr = buffer + total;
+            inv.file._0.write.len = count - total;
+        } else {
+            inv.file._0.tag = FileOp::Tag::FileOp_Read;
+            inv.file._0.read.offset = static_cast<uintptr_t>(offset) + total;
+            inv.file._0.read.buffer_ptr = buffer + total;
+            inv.file._0.read.len = count - total;
+        }
+
+        SyscallResult res = sys_invoke(handle, &inv);
+        if (res.error != SysError::Success) {
+            if (total)
+                break;
+            // a socket or another object without offsets
+            return res.error == SysError::UnsupportedOperation ? ESPIPE : map_error(res.error);
+        }
+        if (!res.value)
+            break;
+        total += res.value;
+    } while (writing && total < count); // like read() and write(): a short read is an answer
+
+    *done = static_cast<ssize_t>(total);
+    return 0;
+}
+
+int Sysdeps<Pread>::operator()(int fd, void *buf, size_t n, off_t off, ssize_t *bytes_read) {
+    return file_at(fd, false, reinterpret_cast<uintptr_t>(buf), n, off, bytes_read);
+}
+
+int Sysdeps<Pwrite>::operator()(int fd, const void *buf, size_t n, off_t off, ssize_t *bytes_written) {
+    return file_at(fd, true, reinterpret_cast<uintptr_t>(buf), n, off, bytes_written);
+}
+
+static int check_iovs(const struct iovec *iovs, int iovc, size_t *total) {
+    if (iovc < 0 || iovc > IOV_MAX)
+        return EINVAL;
+    if (iovc && !iovs)
+        return EFAULT;
+    size_t sum = 0;
+    for (int i = 0; i < iovc; i++) {
+        if (iovs[i].iov_len > static_cast<size_t>(SSIZE_MAX) - sum)
+            return EINVAL;
+        sum += iovs[i].iov_len;
+    }
+    *total = sum;
+    return 0;
+}
+
+// Vectors this small are copied through one buffer, so they make a single read or write: one
+// packet on a pipeline, one append to a file.
+constexpr size_t IOV_BOUNCE = 4096;
+
+int Sysdeps<Readv>::operator()(int fd, const struct iovec *iovs, int iovc, ssize_t *bytes_read) {
+    size_t total;
+    if (int error = check_iovs(iovs, iovc, &total))
+        return error;
+    if (!total) {
+        HandleID handle;
+        if (int error = fd_handle(fd, &handle))
+            return error;
+        *bytes_read = 0;
+        return 0;
+    }
+
+    // One read, as read() makes: a second could block on a pipeline that already gave us data.
+    int first = 0;
+    while (!iovs[first].iov_len)
+        first++;
+    if (iovs[first].iov_len >= IOV_BOUNCE || iovs[first].iov_len == total)
+        return Sysdeps<Read>()(fd, iovs[first].iov_base, iovs[first].iov_len, bytes_read);
+
+    char bounce[IOV_BOUNCE];
+    ssize_t got = 0;
+    if (int error = Sysdeps<Read>()(fd, bounce, total < IOV_BOUNCE ? total : IOV_BOUNCE, &got))
+        return error;
+
+    size_t left = static_cast<size_t>(got);
+    const char *from = bounce;
+    for (int i = first; i < iovc && left; i++) {
+        size_t n = iovs[i].iov_len < left ? iovs[i].iov_len : left;
+        memcpy(iovs[i].iov_base, from, n);
+        from += n;
+        left -= n;
+    }
+    *bytes_read = got;
+    return 0;
+}
+
+int Sysdeps<Writev>::operator()(int fd, const struct iovec *iovs, int iovc, ssize_t *bytes_written) {
+    size_t total;
+    if (int error = check_iovs(iovs, iovc, &total))
+        return error;
+    if (!total) {
+        HandleID handle;
+        if (int error = fd_handle(fd, &handle))
+            return error;
+        *bytes_written = 0;
+        return 0;
+    }
+
+    if (total <= IOV_BOUNCE) {
+        char bounce[IOV_BOUNCE];
+        char *to = bounce;
+        for (int i = 0; i < iovc; i++) {
+            memcpy(to, iovs[i].iov_base, iovs[i].iov_len);
+            to += iovs[i].iov_len;
+        }
+        return Sysdeps<Write>()(fd, bounce, total, bytes_written);
+    }
+
+    size_t done = 0;
+    for (int i = 0; i < iovc; i++) {
+        if (!iovs[i].iov_len)
+            continue;
+        ssize_t n = 0;
+        if (int error = Sysdeps<Write>()(fd, iovs[i].iov_base, iovs[i].iov_len, &n)) {
+            if (done)
+                break;
+            return error;
+        }
+        done += static_cast<size_t>(n);
+        if (static_cast<size_t>(n) < iovs[i].iov_len)
+            break;
+    }
+    *bytes_written = static_cast<ssize_t>(done);
+    return 0;
+}
+
+static int vector_at(int fd, bool writing, const struct iovec *iovs, int iovc, off_t offset, ssize_t *done) {
+    size_t total;
+    if (int error = check_iovs(iovs, iovc, &total))
+        return error;
+    if (!total)
+        return file_at(fd, writing, 0, 0, offset, done);
+
+    size_t moved = 0;
+    for (int i = 0; i < iovc; i++) {
+        if (!iovs[i].iov_len)
+            continue;
+        ssize_t n = 0;
+        if (int error = file_at(fd, writing, reinterpret_cast<uintptr_t>(iovs[i].iov_base),
+                iovs[i].iov_len, offset + static_cast<off_t>(moved), &n)) {
+            if (moved)
+                break;
+            return error;
+        }
+        moved += static_cast<size_t>(n);
+        if (static_cast<size_t>(n) < iovs[i].iov_len)
+            break;
+    }
+    *done = static_cast<ssize_t>(moved);
+    return 0;
+}
+
+int Sysdeps<Preadv>::operator()(int fd, const struct iovec *iovs, int iovc, off_t off, ssize_t *bytes_read) {
+    return vector_at(fd, false, iovs, iovc, off, bytes_read);
+}
+
+int Sysdeps<Pwritev>::operator()(int fd, const struct iovec *iovs, int iovc, off_t off, ssize_t *bytes_written) {
+    return vector_at(fd, true, iovs, iovc, off, bytes_written);
+}
+
 #endif // !MLIBC_BUILDING_RTLD
 
 } // namespace mlibc

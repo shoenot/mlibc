@@ -1,4 +1,5 @@
 #include "sysdeps_shared.hpp"
+#include <mlibc/tid.hpp>
 
 #ifndef MLIBC_BUILDING_RTLD
 #include <mlibc/lock.hpp>
@@ -50,6 +51,24 @@ gid_t Sysdeps<GetGid>::operator()() {
 gid_t Sysdeps<GetEgid>::operator()() {
     ensure_handles();
     return 0;
+}
+
+// One identity per process: the real, effective and saved IDs are the same.
+int Sysdeps<GetResuid>::operator()(uid_t *ruid, uid_t *euid, uid_t *suid) {
+    *ruid = *euid = *suid = Sysdeps<GetUid>()();
+    return 0;
+}
+
+int Sysdeps<GetResgid>::operator()(gid_t *rgid, gid_t *egid, gid_t *sgid) {
+    *rgid = *egid = *sgid = Sysdeps<GetGid>()();
+    return 0;
+}
+
+// The kernel's thread ID for threads mlibc spawned. The main thread has no thread handle to
+// ask, so it keeps this_tid()'s placeholder of 1, as the futex locks already do. IDs are
+// unique within the process, which is what callers of gettid() rely on.
+pid_t Sysdeps<GetTid>::operator()() {
+    return static_cast<pid_t>(this_tid());
 }
 
 

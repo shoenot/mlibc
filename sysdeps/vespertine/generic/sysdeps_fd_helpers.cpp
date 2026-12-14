@@ -477,7 +477,7 @@ int install_fd(HandleID handle, int *fd, int flags) {
 #ifndef MLIBC_BUILDING_RTLD
     ScopedLock table_guard{fd_table_lock};
 #endif
-    for (size_t candidate = 3; candidate < g_fd_table.capacity; candidate++) {
+    for (size_t candidate = 0; candidate < g_fd_table.capacity; candidate++) {
         if (!g_fd_table.entries[candidate]) {
             int error = attach_owned_fd(static_cast<int>(candidate), handle, flags);
             if (!error) {

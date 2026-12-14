@@ -70,6 +70,8 @@ uint64_t from_native(uint64_t native) {
 }
 
 FutexLock g_lock;
+// Counts handlers that have finished; sigsuspend waits for it to move.
+uint32_t g_handled;
 struct sigaction g_actions[MAX_SIGNAL + 1];
 // Process-wide until EINTR needs a target thread; pthread_sigmask lands here too.
 uint64_t g_blocked;
@@ -295,9 +297,11 @@ void deliver(uint64_t signals) {
             action = classify_locked(sig, &handler);
         }
 
-        if (action == Action::Handle)
+        if (action == Action::Handle) {
             run_handler(sig, handler);
-        else if (action == Action::Default)
+            __atomic_fetch_add(&g_handled, 1, __ATOMIC_RELEASE);
+            ::sys_futex_wake(reinterpret_cast<uintptr_t>(&g_handled), SIZE_MAX);
+        } else if (action == Action::Default)
             die_by(sig);
     }
 }
@@ -563,6 +567,33 @@ int Sysdeps<Sigprocmask>::operator()(int how, const sigset_t *set, sigset_t *old
     // POSIX: a newly unblocked pending signal is delivered before sigprocmask returns.
     deliver(ready);
     return 0;
+}
+
+// No thread needs interrupting: handlers run on the signal thread, or on the thread whose
+// sigprocmask unblocked them. So sigsuspend swaps the mask and sleeps until a handler has
+// run. A handler that finishes between reading g_handled and the swap also ends the wait,
+// which at worst is an early EINTR; callers loop on their condition anyway.
+int Sysdeps<Sigsuspend>::operator()(const sigset_t *set) {
+    if (!set)
+        return EFAULT;
+    ensure_handles();
+
+    const uint32_t seen = __atomic_load_n(&g_handled, __ATOMIC_ACQUIRE);
+    sigset_t old;
+    // Delivers anything the new mask unblocks before returning, which moves g_handled.
+    if (int error = Sysdeps<Sigprocmask>()(SIG_SETMASK, set, &old))
+        return error;
+    while (__atomic_load_n(&g_handled, __ATOMIC_ACQUIRE) == seen)
+        ::sys_futex_wait(reinterpret_cast<uintptr_t>(&g_handled), seen);
+    Sysdeps<Sigprocmask>()(SIG_SETMASK, &old, nullptr);
+    return EINTR;
+}
+
+int Sysdeps<Pause>::operator()() {
+    sigset_t mask;
+    if (int error = Sysdeps<Sigprocmask>()(SIG_BLOCK, nullptr, &mask))
+        return error;
+    return Sysdeps<Sigsuspend>()(&mask);
 }
 
 int Sysdeps<Sigpending>::operator()(sigset_t *set) {

@@ -46,6 +46,10 @@ int Sysdeps<FutexWake>::operator()(int *pointer, bool wake_all) {
     return map_error(res.error);
 }
 
+void Sysdeps<Yield>::operator()() {
+    sys_thread_yield();
+}
+
 void Sysdeps<LibcLog>::operator()(const char *message) {
     ensure_handles();
     size_t remaining = strlen(message);
