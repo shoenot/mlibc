@@ -6,6 +6,10 @@
 
 #include <bits/posix/stat.h>
 
+#if defined(_DEFAULT_SOURCE)
+#define S_ISTXT S_ISVTX /* sticky bit, BSD name */
+#endif
+
 #if __MLIBC_LINUX_OPTION
 #include <bits/linux/linux_stat.h>
 #endif /* !__MLIBC_LINUX_OPTION */
