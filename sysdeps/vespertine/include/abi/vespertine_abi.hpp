@@ -60,6 +60,8 @@ constexpr static const size_t SPAWN_ARGS_MAX = 2 * 1024 * 1024;
 constexpr static const size_t SPAWN_GRANTS_MAX = 1024;
 // largest startup blob Spawn and Execute accept (kernel/src/process/procman.rs STARTUP_MAX)
 constexpr static const size_t STARTUP_MAX = 4096;
+// longest ImageRequest::exec_path the kernel accepts
+constexpr static const size_t EXEC_PATH_MAX = 4096;
 
 // Namespace bindings for ProcManOp::CreateNamespace. Each record is
 // [handle: u64 LE][kind: u8][rights: u8][path_len: u16 LE], then for TREE and SLOT a
@@ -668,25 +670,10 @@ struct ProcOp {
     uint32_t code;
   };
 
+  // points at an ImageRequest; request_len must be sizeof(ImageRequest)
   struct ProcOp_Execute_Body {
-    uintptr_t name_ptr;
-    uintptr_t name_len;
-    HandleID exec_handle;
-    HandleID interpreter;
-    HandleID cwd_handle;
-    HandleID source;
-    HandleID sink;
-    HandleID report;
-    uintptr_t capabilities_ptr;
-    uintptr_t capabilities_len;
-    uintptr_t args_buffer_ptr;
-    uintptr_t args_buffer_len;
-    uintptr_t env_buffer_ptr;
-    uintptr_t env_buffer_len;
-    // native signals the new image catches from its first instruction (ProcSignalSet)
-    uint64_t caught;
-    uintptr_t startup_ptr;
-    uintptr_t startup_len;
+    uintptr_t request_ptr;
+    uintptr_t request_len;
   };
 
   Tag tag;
@@ -722,50 +709,65 @@ struct SpawnCredentials {
   };
 };
 
+// What a new process image is built from (vespertine-abi ImageRequest). Spawn embeds it,
+// Execute passes it alone; the kernel checks request_len against its size.
+struct ImageRequest {
+  uintptr_t name_ptr;
+  uintptr_t name_len;
+  HandleID exec_handle;
+  HandleID interpreter;
+  HandleID cwd_handle;
+  HandleID source;
+  HandleID sink;
+  // diagnostics channel (WRITE), or HANDLE_NONE
+  HandleID report;
+  uintptr_t capabilities_ptr;
+  uintptr_t capabilities_len;
+  uintptr_t args_buffer_ptr;
+  uintptr_t args_buffer_len;
+  uintptr_t env_buffer_ptr;
+  uintptr_t env_buffer_len;
+  // opaque to the kernel: copied to the child, which finds it in its ProcessInitPackage
+  uintptr_t startup_ptr;
+  uintptr_t startup_len;
+  // native signals the new image catches from its first instruction (ProcSignalSet)
+  uint64_t caught;
+  // the executable's path in the new image's view, for AT_EXECFN; no NULs, not
+  // terminated. Empty leaves AT_EXECFN out.
+  uintptr_t exec_path_ptr;
+  uintptr_t exec_path_len;
+};
+
+// The image is last, so fields added to ImageRequest leave these offsets alone.
+struct SpawnRequest {
+  HandleID root_handle;
+  AccessRights root_rights;
+  AccessRights root_descendant_rights;
+  AccessRights cwd_rights;
+  AccessRights cwd_descendant_rights;
+  bool start_suspended;
+  // interpret CapabilityGrant::descendant_rights
+  bool has_descendant_grants;
+  SpawnCredentials credentials;
+  HandleID pool;
+  HandleID task_group;
+  ImageRequest image;
+};
+
 struct ProcManOp {
   enum class Tag : uint32_t {
-    // Spawn without descendant rights: the *_descendant_rights bytes and
-    // has_descendant_grants are ignored.
-    ProcManOp_SpawnWithoutDescendants = 0,
     ProcManOp_List = 1,
     ProcManOp_Open = 2,
     ProcManOp_CreateNamespace = 3,
-    // Creates a process from an executable handle. Arguments are NUL-terminated strings
+    // Creates a process from a SpawnRequest. Arguments are NUL-terminated strings
     // in one buffer. start_suspended defers the initial thread until ProcOp::Resume.
     ProcManOp_Spawn = 4,
   };
 
+  // points at a SpawnRequest; request_len must be sizeof(SpawnRequest)
   struct ProcManOp_Spawn_Body {
-    uintptr_t name_ptr;
-    uintptr_t name_len;
-    HandleID exec_handle;
-    HandleID root_handle;
-    AccessRights root_rights;
-    AccessRights root_descendant_rights;
-    HandleID cwd_handle;
-    AccessRights cwd_rights;
-    AccessRights cwd_descendant_rights;
-    HandleID source;
-    HandleID sink;
-    // diagnostics channel (WRITE), or HANDLE_NONE
-    HandleID report;
-    SpawnCredentials credentials;
-    uintptr_t capabilities_ptr;
-    uintptr_t capabilities_len;
-    uintptr_t args_buffer_ptr;
-    uintptr_t args_buffer_len;
-    uintptr_t env_buffer_ptr;
-    uintptr_t env_buffer_len;
-    bool start_suspended;
-    // interpret CapabilityGrant::descendant_rights
-    bool has_descendant_grants;
-    HandleID pool;
-    HandleID interpreter;
-    // opaque to the kernel: copied to the child, which finds it in its ProcessInitPackage
-    uintptr_t startup_ptr;
-    uintptr_t startup_len;
-    HandleID task_group;
-    uint64_t caught;
+    uintptr_t request_ptr;
+    uintptr_t request_len;
   };
 
   struct ProcManOp_List_Body {
@@ -1245,7 +1247,7 @@ struct WinSize {
 };
 
 // Keep these in sync with os/lib/vespertine-abi (wire.rs decodes by these offsets).
-static_assert(sizeof(Invocation) == 208); // INVOCATION_WIRE_LEN
+static_assert(sizeof(Invocation) == 64); // INVOCATION_WIRE_LEN
 
 static_assert(sizeof(CapabilityGrant) == 24);
 static_assert(offsetof(CapabilityGrant, rights) == 8);
@@ -1317,36 +1319,36 @@ static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Abort) == 11);
 static_assert(offsetof(ProcOp, claim_notifications) == 8);
 static_assert(static_cast<unsigned>(ProcOp::Tag::ProcOp_Execute) == 12);
 static_assert(offsetof(ProcOp, execute) == 8);
-static_assert(offsetof(ProcOp::ProcOp_Execute_Body, report) == 56);
-static_assert(offsetof(ProcOp::ProcOp_Execute_Body, env_buffer_len) == 104);
-static_assert(offsetof(ProcOp::ProcOp_Execute_Body, caught) == 112);
-static_assert(offsetof(ProcOp::ProcOp_Execute_Body, startup_len) == 128);
+static_assert(offsetof(ProcOp::ProcOp_Execute_Body, request_len) == 8);
 static_assert(static_cast<unsigned>(NotificationOp::Tag::NotificationOp_SetMask) == 1);
 static_assert(offsetof(NotificationOp, set_mask) == 8);
 static_assert(static_cast<unsigned>(ProcTermReason::Aborted) == 5);
 static_assert(static_cast<unsigned>(ThreadOp::ThreadOp_Join) == 1);
 
-static_assert(sizeof(ProcManOp) == 200);
+static_assert(sizeof(ProcManOp) == 32);
 static_assert(offsetof(ProcManOp, spawn) == 8);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, root_rights) == 32);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, root_descendant_rights) == 33);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, cwd_handle) == 40);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, cwd_descendant_rights) == 49);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, source) == 56);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, sink) == 64);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, report) == 72);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, credentials) == 80);
+static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, request_len) == 8);
 static_assert(offsetof(SpawnCredentials, user) == 4);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, capabilities_ptr) == 88);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, env_buffer_len) == 128);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, start_suspended) == 136);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, has_descendant_grants) == 137);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, pool) == 144);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, interpreter) == 152);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, startup_ptr) == 160);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, startup_len) == 168);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, task_group) == 176);
-static_assert(offsetof(ProcManOp::ProcManOp_Spawn_Body, caught) == 184);
+static_assert(sizeof(ImageRequest) == 152);
+static_assert(offsetof(ImageRequest, exec_handle) == 16);
+static_assert(offsetof(ImageRequest, report) == 56);
+static_assert(offsetof(ImageRequest, capabilities_ptr) == 64);
+static_assert(offsetof(ImageRequest, env_buffer_len) == 104);
+static_assert(offsetof(ImageRequest, startup_ptr) == 112);
+static_assert(offsetof(ImageRequest, caught) == 128);
+static_assert(offsetof(ImageRequest, exec_path_ptr) == 136);
+static_assert(offsetof(ImageRequest, exec_path_len) == 144);
+
+static_assert(sizeof(SpawnRequest) == 192);
+static_assert(offsetof(SpawnRequest, root_rights) == 8);
+static_assert(offsetof(SpawnRequest, cwd_descendant_rights) == 11);
+static_assert(offsetof(SpawnRequest, start_suspended) == 12);
+static_assert(offsetof(SpawnRequest, has_descendant_grants) == 13);
+static_assert(offsetof(SpawnRequest, credentials) == 16);
+static_assert(offsetof(SpawnRequest, pool) == 24);
+static_assert(offsetof(SpawnRequest, task_group) == 32);
+static_assert(offsetof(SpawnRequest, image) == 40);
+
 static_assert(offsetof(ProcManOp::ProcManOp_List_Body, sink) == 16);
 
 static_assert(offsetof(SocketOp::SocketOp_PublishPacket_Body, display_ptr) == 8);

@@ -332,11 +332,45 @@ char *pack(char *const list[], char *out) {
     return out;
 }
 
+// The child's AT_EXECFN: the path we opened, made absolute against our cwd, which is
+// valid in the child because it shares our view. Left empty if that fails; it is a hint.
+void exec_path_of(const char *found, char *out, size_t size) {
+    out[0] = '\0';
+    size_t len = strlen(found);
+    if (found[0] == '/') {
+        if (len < size)
+            memcpy(out, found, len + 1);
+        return;
+    }
+    while (found[0] == '.' && found[1] == '/') {
+        found += 2;
+        len -= 2;
+    }
+    if (Sysdeps<GetCwd>{}(out, size)) {
+        out[0] = '\0';
+        return;
+    }
+    size_t cwd_len = strlen(out);
+    const bool slash = cwd_len && out[cwd_len - 1] == '/';
+    if (cwd_len + !slash + len >= size) {
+        out[0] = '\0';
+        return;
+    }
+    if (!slash)
+        out[cwd_len++] = '/';
+    memcpy(out + cwd_len, found, len + 1);
+}
+
 // posix_spawnp searches the caller's PATH, and only for a name without a slash.
-int find_executable(const char *path, bool search, HandleID *image) {
+// exec_path gets the path that matched, for AT_EXECFN.
+int find_executable(const char *path, bool search, HandleID *image, char *exec_path, size_t exec_path_size) {
     const AccessRights rights = AccessRights::READ | AccessRights::EXECUTE;
-    if (!search || strchr(path, '/'))
-        return resolve_path(path, rights, image);
+    if (!search || strchr(path, '/')) {
+        int error = resolve_path(path, rights, image);
+        if (!error)
+            exec_path_of(path, exec_path, exec_path_size);
+        return error;
+    }
 
     const char *dirs = getenv("PATH");
     if (!dirs || !*dirs)
@@ -356,8 +390,10 @@ int find_executable(const char *path, bool search, HandleID *image) {
             candidate[dir_len] = '/';
             strcpy(candidate + dir_len + 1, path);
             int error = resolve_path(candidate, rights, image);
-            if (!error)
+            if (!error) {
+                exec_path_of(candidate, exec_path, exec_path_size);
                 return 0;
+            }
             if (error != ENOENT && error != ENOTDIR)
                 last = error;
         }
@@ -473,9 +509,10 @@ int pack_strings(char *const argv[], char *const envp[], char **strings, size_t 
 
 // The executable and, for a dynamic one, its interpreter. Both stay HANDLE_NONE or 0 when
 // they aren't opened.
-int open_image(const char *path, bool search, HandleID *image, HandleID *interpreter) {
+int open_image(const char *path, bool search, HandleID *image, HandleID *interpreter,
+               char *exec_path, size_t exec_path_size) {
     char interpreter_path[256];
-    if (int error = find_executable(path, search, image))
+    if (int error = find_executable(path, search, image, exec_path, exec_path_size))
         return error;
     if (int error = interpreter_of(*image, interpreter_path, sizeof interpreter_path))
         return error;
@@ -616,12 +653,13 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
             child_fds[fd].set = false;
     }
 
+    char exec_path[EXEC_PATH_MAX];
     HandleID stdio[3];
     size_t grant_count = 0;
     size_t args_len = 0, env_len = 0;
     if ((error = collect_fds(stdio, &grant_count)) ||
         (error = pack_strings(argv, envp, &strings, &args_len, &env_len)) ||
-        (error = open_image(path, search, &image, &interpreter))) {
+        (error = open_image(path, search, &image, &interpreter, exec_path, sizeof exec_path))) {
         release();
         return error;
     }
@@ -642,37 +680,44 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
     // our startup cwd carries the rights we were given; one from chdir is a traverse-only position
     const bool startup_cwd = cwd == HANDLE_NONE && g_cwd_handle == VESPERTINE_HANDLE_CWD;
 
+    SpawnRequest req{};
+    req.root_handle = g_root_handle;
+    req.root_rights = g_init_pkg->root_rights;
+    req.root_descendant_rights = g_init_pkg->root_descendant_rights;
+    req.cwd_rights = startup_cwd ? g_init_pkg->cwd_rights : AccessRights(AccessRights::TRAVERSE);
+    req.cwd_descendant_rights = startup_cwd ? g_init_pkg->cwd_descendant_rights : AccessRights(0);
+    req.start_suspended = false;
+    req.has_descendant_grants = true;
+    req.credentials.tag = SpawnCredentials::Tag::SpawnCredentials_Inherit;
+    req.pool = g_mem_pool;
+    req.task_group = group.handle;
+
+    ImageRequest &img = req.image;
+    img.name_ptr = reinterpret_cast<uintptr_t>(name);
+    img.name_len = strnlen(name, PROC_NAME_LEN_MAX);
+    img.exec_handle = image;
+    img.interpreter = interpreter;
+    img.cwd_handle = cwd != HANDLE_NONE ? cwd : g_cwd_handle;
+    img.source = stdio[0];
+    img.sink = stdio[1];
+    img.report = stdio[2];
+    img.capabilities_ptr = reinterpret_cast<uintptr_t>(grants);
+    img.capabilities_len = grant_count;
+    img.args_buffer_ptr = reinterpret_cast<uintptr_t>(strings);
+    img.args_buffer_len = args_len;
+    img.env_buffer_ptr = reinterpret_cast<uintptr_t>(strings + args_len);
+    img.env_buffer_len = env_len;
+    img.startup_ptr = reinterpret_cast<uintptr_t>(&startup_blob);
+    img.startup_len = startup_size();
+    img.caught = startup_native_caught(startup_blob);
+    img.exec_path_ptr = reinterpret_cast<uintptr_t>(exec_path);
+    img.exec_path_len = strlen(exec_path);
+
     Invocation inv{};
     inv.tag = Invocation::Tag::Invocation_ProcessManager;
     inv.process_manager._0.tag = ProcManOp::Tag::ProcManOp_Spawn;
-    auto &spawn = inv.process_manager._0.spawn;
-    spawn.name_ptr = reinterpret_cast<uintptr_t>(name);
-    spawn.name_len = strnlen(name, PROC_NAME_LEN_MAX);
-    spawn.exec_handle = image;
-    spawn.root_handle = g_root_handle;
-    spawn.root_rights = g_init_pkg->root_rights;
-    spawn.root_descendant_rights = g_init_pkg->root_descendant_rights;
-    spawn.cwd_handle = cwd != HANDLE_NONE ? cwd : g_cwd_handle;
-    spawn.cwd_rights = startup_cwd ? g_init_pkg->cwd_rights : AccessRights(AccessRights::TRAVERSE);
-    spawn.cwd_descendant_rights = startup_cwd ? g_init_pkg->cwd_descendant_rights : AccessRights(0);
-    spawn.source = stdio[0];
-    spawn.sink = stdio[1];
-    spawn.report = stdio[2];
-    spawn.credentials.tag = SpawnCredentials::Tag::SpawnCredentials_Inherit;
-    spawn.capabilities_ptr = reinterpret_cast<uintptr_t>(grants);
-    spawn.capabilities_len = grant_count;
-    spawn.args_buffer_ptr = reinterpret_cast<uintptr_t>(strings);
-    spawn.args_buffer_len = args_len;
-    spawn.env_buffer_ptr = reinterpret_cast<uintptr_t>(strings + args_len);
-    spawn.env_buffer_len = env_len;
-    spawn.start_suspended = false;
-    spawn.has_descendant_grants = true;
-    spawn.pool = g_mem_pool;
-    spawn.interpreter = interpreter;
-    spawn.startup_ptr = reinterpret_cast<uintptr_t>(&startup_blob);
-    spawn.startup_len = startup_size();
-    spawn.task_group = group.handle;
-    spawn.caught = startup_native_caught(startup_blob);
+    inv.process_manager._0.spawn.request_ptr = reinterpret_cast<uintptr_t>(&req);
+    inv.process_manager._0.spawn.request_len = sizeof(req);
 
     SyscallResult result = sys_invoke(procman, &inv);
     release();
@@ -748,13 +793,14 @@ int exec_locked(const char *path, char *const argv[], char *const envp[]) {
         }
     };
 
+    char exec_path[EXEC_PATH_MAX];
     HandleID stdio[3];
     size_t grant_count = 0;
     size_t args_len = 0, env_len = 0;
     int error = 0;
     if ((error = collect_fds(stdio, &grant_count)) ||
         (error = pack_strings(argv, envp, &strings, &args_len, &env_len)) ||
-        (error = open_image(path, false, &image, &interpreter))) {
+        (error = open_image(path, false, &image, &interpreter, exec_path, sizeof exec_path))) {
         release();
         return error;
     }
@@ -796,27 +842,32 @@ int exec_locked(const char *path, char *const argv[], char *const envp[]) {
     const char *slash = strrchr(path, '/');
     const char *name = slash ? slash + 1 : path;
 
+    ImageRequest req{};
+    req.name_ptr = reinterpret_cast<uintptr_t>(name);
+    req.name_len = strnlen(name, PROC_NAME_LEN_MAX);
+    req.exec_handle = image;
+    req.interpreter = interpreter;
+    req.cwd_handle = g_cwd_handle;
+    req.source = stdio[0];
+    req.sink = stdio[1];
+    req.report = stdio[2];
+    req.capabilities_ptr = reinterpret_cast<uintptr_t>(grants);
+    req.capabilities_len = grant_count;
+    req.args_buffer_ptr = reinterpret_cast<uintptr_t>(strings);
+    req.args_buffer_len = args_len;
+    req.env_buffer_ptr = reinterpret_cast<uintptr_t>(strings + args_len);
+    req.env_buffer_len = env_len;
+    req.startup_ptr = reinterpret_cast<uintptr_t>(&startup_blob);
+    req.startup_len = startup_size();
+    req.caught = startup_native_caught(startup_blob);
+    req.exec_path_ptr = reinterpret_cast<uintptr_t>(exec_path);
+    req.exec_path_len = strlen(exec_path);
+
     Invocation inv{};
     inv.tag = Invocation::Tag::Invocation_Proc;
     inv.proc._0.tag = ProcOp::Tag::ProcOp_Execute;
-    auto &execute = inv.proc._0.execute;
-    execute.name_ptr = reinterpret_cast<uintptr_t>(name);
-    execute.name_len = strnlen(name, PROC_NAME_LEN_MAX);
-    execute.exec_handle = image;
-    execute.interpreter = interpreter;
-    execute.cwd_handle = g_cwd_handle;
-    execute.source = stdio[0];
-    execute.sink = stdio[1];
-    execute.report = stdio[2];
-    execute.capabilities_ptr = reinterpret_cast<uintptr_t>(grants);
-    execute.capabilities_len = grant_count;
-    execute.args_buffer_ptr = reinterpret_cast<uintptr_t>(strings);
-    execute.args_buffer_len = args_len;
-    execute.env_buffer_ptr = reinterpret_cast<uintptr_t>(strings + args_len);
-    execute.env_buffer_len = env_len;
-    execute.caught = startup_native_caught(startup_blob);
-    execute.startup_ptr = reinterpret_cast<uintptr_t>(&startup_blob);
-    execute.startup_len = startup_size();
+    inv.proc._0.execute.request_ptr = reinterpret_cast<uintptr_t>(&req);
+    inv.proc._0.execute.request_len = sizeof(req);
 
     SyscallResult result = sys_invoke(g_self_handle, &inv);
     __ensure(result.error != SysError::Success); // success never returns to this image
