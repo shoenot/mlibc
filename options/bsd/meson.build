@@ -11,14 +11,8 @@ libc_sources += files(
 	'generic/bsd_stdlib.cpp',
 	'generic/bsd_string.cpp',
 	'generic/pty.cpp',
-	'generic/user_group.cpp',
-	'generic/util.cpp',
-    'generic/setmode.cpp',
-    'generic/freezero.cpp',
-    'generic/progname.cpp',
-    'generic/recallocarray.cpp',
-    'generic/timingsafe_bcmp.cpp',
-    'generic/timingsafe_memcmp.cpp',
+  'generic/bsd_string.cpp',
+  'generic/bsd_unistd.cpp',
 )
 
 if not no_headers
@@ -53,8 +47,9 @@ if not no_headers
 		'include/bits/bsd/bsd_pwd.h',
 		'include/bits/bsd/bsd_string.h',
 		'include/bits/bsd/bsd_stdlib.h',
-        'include/bits/bsd/err.h',
-        'include/bits/bsd/bsd_unistd.h',
+    'include/bits/bsd/bsd_string.h',
+    'include/bits/bsd/err.h',
+    'include/bits/bsd/bsd_unistd.h',
 		subdir: 'bits/bsd'
 	)
 endif
