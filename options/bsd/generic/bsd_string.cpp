@@ -72,6 +72,7 @@ timingsafe_memcmp(const void *b1, const void *b2, size_t len)
     }
 
     return (res);
+}
 
 void strmode(mode_t mode, char *p) {
 	switch (mode & S_IFMT) {

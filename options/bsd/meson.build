@@ -10,9 +10,10 @@ libc_sources += files(
 	'generic/getopt.cpp',
 	'generic/bsd_stdlib.cpp',
 	'generic/bsd_string.cpp',
+	'generic/bsd_unistd.cpp',
 	'generic/pty.cpp',
-  'generic/bsd_string.cpp',
-  'generic/bsd_unistd.cpp',
+	'generic/user_group.cpp',
+	'generic/util.cpp',
 )
 
 if not no_headers
@@ -45,11 +46,10 @@ if not no_headers
 	install_headers(
 		'include/bits/bsd/bsd_grp.h',
 		'include/bits/bsd/bsd_pwd.h',
-		'include/bits/bsd/bsd_string.h',
 		'include/bits/bsd/bsd_stdlib.h',
-    'include/bits/bsd/bsd_string.h',
-    'include/bits/bsd/err.h',
-    'include/bits/bsd/bsd_unistd.h',
+		'include/bits/bsd/bsd_string.h',
+		'include/bits/bsd/bsd_unistd.h',
+		'include/bits/bsd/err.h',
 		subdir: 'bits/bsd'
 	)
 endif
