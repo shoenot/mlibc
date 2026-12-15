@@ -5,11 +5,14 @@ endif
 libc_sources += files(
 	'generic/arpa-nameser.cpp',
 	'generic/ether.cpp',
+	'generic/err.cpp',
+	'generic/fts.cpp',
 	'generic/getopt.cpp',
 	'generic/bsd_stdlib.cpp',
+	'generic/bsd_string.cpp',
 	'generic/pty.cpp',
-    'generic/bsd_string.cpp',
-    'generic/bsd_unistd.cpp',
+  'generic/bsd_string.cpp',
+  'generic/bsd_unistd.cpp',
 )
 
 if not no_headers
@@ -20,7 +23,9 @@ if not no_headers
 	
 	install_headers(
 		'include/fstab.h',
+		'include/fts.h',
 		'include/pty.h',
+		'include/util.h',
 		'include/utmp.h',
 	)
 	install_headers(
@@ -38,9 +43,13 @@ if not no_headers
 		subdir: 'netinet'
 	)
 	install_headers(
+		'include/bits/bsd/bsd_grp.h',
+		'include/bits/bsd/bsd_pwd.h',
+		'include/bits/bsd/bsd_string.h',
 		'include/bits/bsd/bsd_stdlib.h',
-        'include/bits/bsd/bsd_string.h',
-        'include/bits/bsd/bsd_unistd.h',
+    'include/bits/bsd/bsd_string.h',
+    'include/bits/bsd/err.h',
+    'include/bits/bsd/bsd_unistd.h',
 		subdir: 'bits/bsd'
 	)
 endif

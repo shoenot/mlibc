@@ -1386,7 +1386,8 @@ pid_t fork(void) {
 	return child;
 }
 
-pid_t vfork(void) {
+// Weak so a port can provide the real thing, which has to be assembly.
+[[gnu::weak]] pid_t vfork(void) {
 	auto self = mlibc::get_current_tcb();
 	auto parent_tid = self->tid;
 	pid_t child;
