@@ -69,7 +69,7 @@ int wait_forever_without_fds() {
     uint32_t idle = 0;
     for (;;) {
         auto result = sys_futex_wait(reinterpret_cast<uintptr_t>(&idle), 0);
-        if (result.error != SysError::Success && result.error != SysError::WouldBlock)
+        if (result.error != SysError_Success && result.error != SysError_WouldBlock)
             return map_error(result.error);
     }
 }
@@ -79,16 +79,7 @@ int wait_forever_without_fds() {
 namespace mlibc {
 
 int wait_poll_handles(WaitItem *items, size_t count, bool timed, size_t deadline_ns) {
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_Wait;
-    if (timed) {
-        inv.wait._0.tag = WaitOp::Tag::WaitOp_ManyUntil;
-        inv.wait._0.many_until = {reinterpret_cast<uintptr_t>(items), count, deadline_ns};
-    } else {
-        inv.wait._0.tag = WaitOp::Tag::WaitOp_Many;
-        inv.wait._0.many = {reinterpret_cast<uintptr_t>(items), count};
-    }
-    return map_error(sys_invoke(g_self_handle, &inv).error);
+    return map_error(sys_wait_many(items, count, timed ? deadline_ns : NO_DEADLINE).error);
 }
 
 static int poll_until(struct pollfd *fds, nfds_t count, bool timed, size_t deadline, HandleID event, int *num_events) {
@@ -132,7 +123,7 @@ static int poll_until(struct pollfd *fds, nfds_t count, bool timed, size_t deadl
                 continue;
             }
 
-            uint32_t signals = Signal::PEER_CLOSED;
+            uint32_t signals = Signal_PEER_CLOSED.bits;
             if (pin.input) {
                 if (probed != pin.description) {
                     if (int error = probe_poll_input(pin.description, wake, projected, retry))
@@ -144,17 +135,17 @@ static int poll_until(struct pollfd *fds, nfds_t count, bool timed, size_t deadl
                 if (fd.events & read_events)
                     cursor_mask |= cursor_readable;
                 if (!projected)
-                    signals |= Signal::READABLE;
+                    signals |= Signal_READABLE.bits;
                 else if (!(fd.events & read_events))
                     cursor_mask |= cursor_empty;
                 waits.add(wake, cursor_mask);
             }
             if (pin.output && (fd.events & write_events))
-                signals |= Signal::WRITABLE;
+                signals |= Signal_WRITABLE.bits;
             slots[i] = waits.add(pin.handle, signals);
         }
 
-        size_t signal_slot = event ? waits.add(event, Signal::USER_0) : NO_SLOT;
+        size_t signal_slot = event ? waits.add(event, Signal_USER_0.bits) : NO_SLOT;
         // More distinct handles than one kernel wait can hold.
         if (waits.full)
             return ENOMEM;
@@ -164,7 +155,7 @@ static int poll_until(struct pollfd *fds, nfds_t count, bool timed, size_t deadl
                 return error;
         }
 
-        if (event && (waits.items[signal_slot].pending.bits & Signal::USER_0))
+        if (event && (waits.items[signal_slot].pending.bits & Signal_USER_0.bits))
             return EINTR;
 
         for (size_t i = 0; i < count; ++i) {
@@ -173,9 +164,9 @@ static int poll_until(struct pollfd *fds, nfds_t count, bool timed, size_t deadl
                 fd.revents = POLLNVAL;
             } else if (slots[i] != no_slot) {
                 const auto pending = waits.items[slots[i]].pending.bits;
-                if (pins.fds[i].output && (pending & Signal::WRITABLE))
+                if (pins.fds[i].output && (pending & Signal_WRITABLE.bits))
                     fd.revents |= fd.events & write_events;
-                if (pending & Signal::PEER_CLOSED)
+                if (pending & Signal_PEER_CLOSED.bits)
                     fd.revents |= pins.fds[i].output ? POLLERR : POLLHUP;
             }
             if (fd.revents)

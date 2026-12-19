@@ -46,13 +46,13 @@ static int open_path(HandleID start, const char *path, AccessRights rights, Acce
     inv.directory._0.open_any = {
         start, reinterpret_cast<uintptr_t>(path), strlen(path), accept,
         rights, optional,
-        AccessRights::LIST | AccessRights::TRAVERSE, AccessRights(0),
+        AccessRights_LIST | AccessRights_TRAVERSE, AccessRights(0),
     };
     SyscallResult result = ::sys_invoke(g_root_handle, &inv);
     // no descendant rights are asked for on objects, so the mask is the only TypeMismatch left
-    if (result.error == SysError::TypeMismatch && !directory_ok)
+    if (result.error == SysError_TypeMismatch && !directory_ok)
         return EISDIR;
-    if (result.error != SysError::Success)
+    if (result.error != SysError_Success)
         return map_error(result.error);
     *handle = result.value;
     return 0;
@@ -60,17 +60,17 @@ static int open_path(HandleID start, const char *path, AccessRights rights, Acce
 
 // Creates and removals go through the namespace by path rather than through a parent
 // directory handle: a create slot or a synthetic directory has no parent to act on.
-static int edit_path(HandleID start, const char *path, PathEdit edit, HandleID *created) {
+static int edit_path(HandleID start, const char *path, PathOp edit, HandleID *created) {
     Invocation inv{};
     inv.tag = Invocation::Tag::Invocation_Directory;
     inv.directory._0.tag = DirectoryOp::Tag::DirectoryOp_EditPath;
     inv.directory._0.edit_path = {start, reinterpret_cast<uintptr_t>(path), strlen(path), edit};
 
     SyscallResult result = ::sys_invoke(g_root_handle, &inv);
-    if (result.error != SysError::Success) {
+    if (result.error != SysError_Success) {
         // The filesystem reports an existing name as InvalidArgument.
-        const bool creating = edit == PathEdit::CreateFile || edit == PathEdit::CreateDirectory;
-        return creating && result.error == SysError::InvalidArgument ? EEXIST : map_error(result.error);
+        const bool creating = edit == PathOp_CreateFile || edit == PathOp_CreateDirectory;
+        return creating && result.error == SysError_InvalidArgument ? EEXIST : map_error(result.error);
     }
 
     if (created)
@@ -93,26 +93,12 @@ int Sysdeps<Write>::operator()(int fd, const void *buf, size_t count, ssize_t *b
 
     size_t total = 0;
     while (total < count) {
-        FileOp::FileOp_Write_Body write_body;
-        write_body.offset = (uintptr_t)-1; // Request kernel-side cursor
-        write_body.buffer_ptr = reinterpret_cast<uintptr_t>(buf) + total;
-        write_body.len = count - total;
+        const char *chunk = static_cast<const char *>(buf) + total;
+        SyscallResult res = sys_write(handle, CURSOR, chunk, count - total);
+        if (res.error == SysError_InvalidArgument || res.error == SysError_UnsupportedOperation)
+            res = sys_write(handle, 0, chunk, count - total);
 
-        FileOp file_op;
-        file_op.tag = FileOp::Tag::FileOp_Write;
-        file_op.write = write_body;
-
-        Invocation inv;
-        inv.tag = Invocation::Tag::Invocation_File;
-        inv.file._0 = file_op;
-
-        SyscallResult res = sys_invoke(handle, &inv);
-        if (res.error == SysError::InvalidArgument || res.error == SysError::UnsupportedOperation) {
-            inv.file._0.write.offset = 0;
-            res = sys_invoke(handle, &inv);
-        }
-
-        if (res.error != SysError::Success) {
+        if (res.error != SysError_Success) {
             if (total != 0) break;
             return map_error(res.error);
         }
@@ -135,26 +121,11 @@ int Sysdeps<Read>::operator()(int fd, void *buf, size_t count, ssize_t *bytes_re
     HandleID handle = g_fd_table.entries[fd];
     if (handle == 0) return EBADF;
 
-    FileOp::FileOp_Read_Body read_body;
-    read_body.offset = (uintptr_t)-1; // Request kernel-side cursor
-    read_body.buffer_ptr = reinterpret_cast<uintptr_t>(buf);
-    read_body.len = count;
+    SyscallResult res = sys_read(handle, CURSOR, buf, count);
+    if (res.error == SysError_InvalidArgument || res.error == SysError_UnsupportedOperation)
+        res = sys_read(handle, 0, buf, count);
 
-    FileOp file_op;
-    file_op.tag = FileOp::Tag::FileOp_Read;
-    file_op.read = read_body;
-
-    Invocation inv;
-    inv.tag = Invocation::Tag::Invocation_File;
-    inv.file._0 = file_op;
-
-    SyscallResult res = sys_invoke(handle, &inv);
-    if (res.error == SysError::InvalidArgument || res.error == SysError::UnsupportedOperation) {
-        inv.file._0.read.offset = 0;
-        res = sys_invoke(handle, &inv);
-    }
-
-    if (res.error != SysError::Success) return map_error(res.error);
+    if (res.error != SysError_Success) return map_error(res.error);
 
     *bytes_read = res.value;
     return 0;
@@ -244,7 +215,7 @@ int Sysdeps<OpenDir>::operator()(const char *path, int *handle) {
         return EINVAL;
 
     HandleID dir;
-    int error = resolve_path(path, AccessRights::LIST | AccessRights::TRAVERSE, &dir);
+    int error = resolve_path(path, AccessRights_LIST | AccessRights_TRAVERSE, &dir);
     if (error)
         return error;
 
@@ -306,7 +277,7 @@ int Sysdeps<ReadEntries>::operator()(int fd, void *buffer, size_t max_size, size
     SyscallResult result = ::sys_invoke(dir, &invocation);
     ::sys_close(write_end);
 
-    if (result.error != SysError::Success) {
+    if (result.error != SysError_Success) {
         ::sys_close(read_end);
         return map_error(result.error);
     }
@@ -437,7 +408,7 @@ int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *new_offse
     inv.file._0 = file_op;
 
     SyscallResult res = sys_invoke(handle, &inv);
-    if (res.error == SysError::UnsupportedOperation) {
+    if (res.error == SysError_UnsupportedOperation) {
         if (whence != SEEK_SET || offset < 0)
             return ESPIPE;
 
@@ -455,7 +426,7 @@ int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *new_offse
             *new_offset = offset;
         return 0;
     }
-    if (res.error != SysError::Success) return map_error(res.error);
+    if (res.error != SysError_Success) return map_error(res.error);
 
     if (new_offset) {
         *new_offset = res.value;
@@ -496,25 +467,25 @@ static void label_created(HandleID handle, mode_t mode) {
 
 static int open_existing(HandleID start, const char *path, int flags, HandleID *handle) {
     if (flags & O_DIRECTORY)
-        return resolve_path_from(path, start, AccessRights::LIST | AccessRights::TRAVERSE, handle);
+        return resolve_path_from(path, start, AccessRights_LIST | AccessRights_TRAVERSE, handle);
 
     const int access = flags & O_ACCMODE;
-    AccessRights required = AccessRights::READ;
+    AccessRights required = AccessRights_READ;
     if (access == O_WRONLY)
-        required = AccessRights::WRITE;
+        required = AccessRights_WRITE;
     else if (access == O_RDWR)
-        required = AccessRights::READ | AccessRights::WRITE;
+        required = AccessRights_READ | AccessRights_WRITE;
 
-    AccessRights optional = AccessRights::MUTATE;
+    AccessRights optional = AccessRights_MUTATE;
     if (access == O_RDONLY)
-        optional = optional | AccessRights::EXECUTE;
+        optional = optional | AccessRights_EXECUTE;
 
     const bool directory_ok = access == O_RDONLY && !(flags & (O_CREAT | O_TRUNC));
     return open_path(start, path, required, optional, directory_ok, handle);
 }
 
 static int create_at(HandleID start, const char *path, mode_t mode, HandleID *handle) {
-    if (int error = edit_path(start, path, PathEdit::CreateFile, handle))
+    if (int error = edit_path(start, path, PathOp_CreateFile, handle))
         return error;
     label_created(*handle, mode);
     return 0;
@@ -566,16 +537,8 @@ int Sysdeps<Openat>::operator()(int dirfd, const char *path, int flags, mode_t m
             return EINVAL;
         }
     
-        FileOp file_op;
-        file_op.tag = FileOp::Tag::FileOp_Truncate;
-        file_op.truncate.size = 0;
-    
-        Invocation invocation;
-        invocation.tag = Invocation::Tag::Invocation_File;
-        invocation.file._0 = file_op;
-    
-        SyscallResult result = ::sys_invoke(file_handle, &invocation);
-        if (result.error != SysError::Success) {
+        SyscallResult result = ::sys_set_size(file_handle, 0);
+        if (result.error != SysError_Success) {
             ::sys_close(file_handle);
             return map_error(result.error);
         }
@@ -605,7 +568,7 @@ int Sysdeps<Mkdirat>::operator()(int dirfd, const char *path, mode_t mode) {
     if (error)
         return error;
 
-    return edit_path(start, path, PathEdit::CreateDirectory, nullptr);
+    return edit_path(start, path, PathOp_CreateDirectory, nullptr);
 }
 
 int Sysdeps<Unlinkat>::operator()(int dirfd, const char *path, int flags) {
@@ -630,7 +593,7 @@ int Sysdeps<Unlinkat>::operator()(int dirfd, const char *path, int flags) {
         return error ? error : (S_ISDIR(st.st_mode) ? EISDIR : ENOTDIR);
     }
 
-    return edit_path(start, path, (flags & AT_REMOVEDIR) ? PathEdit::RemoveDirectory : PathEdit::Unlink, nullptr);
+    return edit_path(start, path, (flags & AT_REMOVEDIR) ? PathOp_RemoveDirectory : PathOp_Unlink, nullptr);
 }
 
 int Sysdeps<Rmdir>::operator()(const char *path) {
@@ -676,15 +639,15 @@ int Sysdeps<Renameat>::operator()(int olddirfd, const char *old_path,
     char old_storage[4096], new_storage[4096];
     const char *old_name, *new_name;
     HandleID old_parent, new_parent;
-    error = resolve_parent(old_path, old_start, AccessRights::REMOVE,
+    error = resolve_parent(old_path, old_start, AccessRights_REMOVE,
             &old_parent, &old_name, old_storage, sizeof(old_storage));
     if (error)
         return error;
 
-    error = resolve_parent(new_path, new_start, AccessRights::CREATE | AccessRights::REMOVE,
+    error = resolve_parent(new_path, new_start, AccessRights_CREATE | AccessRights_REMOVE,
             &new_parent, &new_name, new_storage, sizeof(new_storage));
     if (error == EACCES)
-        error = resolve_parent(new_path, new_start, AccessRights::CREATE,
+        error = resolve_parent(new_path, new_start, AccessRights_CREATE,
                 &new_parent, &new_name, new_storage, sizeof(new_storage));
     if (!error) {
         Invocation inv{};
@@ -723,7 +686,7 @@ static int metadata_at(int dirfd, const char *path, int flags, const FileOp *op)
         error = path_start(dirfd, path, &start);
         if (error)
             return error;
-        error = resolve_path_from(path, start, op ? AccessRights::MUTATE : AccessRights(0), &handle);
+        error = resolve_path_from(path, start, op ? AccessRights_MUTATE : AccessRights(0), &handle);
     }
     if (error)
         return error;
@@ -792,11 +755,7 @@ static_assert(TIME_NOW == UTIME_NOW && TIME_OMIT == UTIME_OMIT);
 
 static int fs_stat_handle(HandleID handle, struct statvfs *out) {
     FsStats fs{};
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_File;
-    inv.file._0.tag = FileOp::Tag::FileOp_FilesystemStat;
-    inv.file._0.filesystem_stat.stat_ptr = reinterpret_cast<uintptr_t>(&fs);
-    if (int error = map_error(::sys_invoke(handle, &inv).error))
+    if (int error = map_error(::sys_describe(handle, View_FsStats, &fs, sizeof(fs)).error))
         return error;
 
     *out = {};
@@ -812,9 +771,9 @@ static int fs_stat_handle(HandleID handle, struct statvfs *out) {
     out->f_namemax = fs.maximum_name_length;
     // Vespertine has no setuid bits.
     out->f_flag = ST_NOSUID;
-    if (fs.flags & FILESYSTEM_READ_ONLY)
+    if (fs.flags & FilesystemFlags_READ_ONLY)
         out->f_flag |= ST_RDONLY;
-    if (!(fs.flags & FILESYSTEM_RECORDS_ATIME))
+    if (!(fs.flags & FilesystemFlags_RECORDS_ATIME))
         out->f_flag |= ST_NOATIME;
     return 0;
 }
@@ -876,14 +835,9 @@ int Sysdeps<Utimensat>::operator()(int dirfd, const char *pathname, const struct
 }
 
 static int change_cwd(HandleID start, const char *path) {
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_Directory;
-    inv.directory._0.tag = DirectoryOp::Tag::DirectoryOp_OpenDirectory;
-    inv.directory._0.open_directory = {
-        start, reinterpret_cast<uintptr_t>(path), strlen(path), AccessRights::TRAVERSE, AccessRights(0),
-    };
-    SyscallResult result = ::sys_invoke(g_root_handle, &inv);
-    if (result.error != SysError::Success)
+    SyscallResult result = ::sys_open_any(g_root_handle, start, path, strlen(path), ACCEPT_DIRECTORY,
+            AccessRights{0}, AccessRights{0}, AccessRights_TRAVERSE, AccessRights{0});
+    if (result.error != SysError_Success)
         return map_error(result.error);
     HandleID next = result.value;
 
@@ -935,9 +889,9 @@ int Sysdeps<GetCwd>::operator()(char *buffer, size_t size) {
     inv.directory._0.view_path = {reinterpret_cast<uintptr_t>(buffer), size - 1};
 
     SyscallResult result = ::sys_invoke(g_cwd_handle, &inv);
-    if (result.error == SysError::BufferFull)
+    if (result.error == SysError_BufferFull)
         return ERANGE;
-    if (result.error != SysError::Success)
+    if (result.error != SysError_Success)
         return map_error(result.error);
 
     buffer[result.value] = '\0';
@@ -968,16 +922,7 @@ int Sysdeps<Ftruncate>::operator()(int fd, off_t size) {
     if (handle == 0)
         return EBADF;
 
-    FileOp file_op;
-    file_op.tag = FileOp::Tag::FileOp_Truncate;
-    file_op.truncate.size = size;
-
-    Invocation invocation;
-    invocation.tag = Invocation::Tag::Invocation_File;
-    invocation.file._0 = file_op;
-
-    SyscallResult result = ::sys_invoke(handle, &invocation);
-    return map_error(result.error);
+    return map_error(::sys_set_size(handle, static_cast<size_t>(size)).error);
 }
 
 int Sysdeps<Truncate>::operator()(const char *path, off_t length) {
@@ -990,7 +935,7 @@ int Sysdeps<Truncate>::operator()(const char *path, off_t length) {
     ensure_handles();
 
     HandleID handle;
-    if (int error = resolve_path(path, AccessRights::WRITE, &handle))
+    if (int error = resolve_path(path, AccessRights_WRITE, &handle))
         return error;
 
     struct stat st{};
@@ -998,11 +943,7 @@ int Sysdeps<Truncate>::operator()(const char *path, off_t length) {
     if (!error && S_ISDIR(st.st_mode))
         error = EISDIR;
     if (!error) {
-        Invocation inv{};
-        inv.tag = Invocation::Tag::Invocation_File;
-        inv.file._0.tag = FileOp::Tag::FileOp_Truncate;
-        inv.file._0.truncate.size = static_cast<uintptr_t>(length);
-        error = map_error(::sys_invoke(handle, &inv).error);
+        error = map_error(::sys_set_size(handle, static_cast<size_t>(length)).error);
     }
     ::sys_close(handle);
     return error;
@@ -1035,13 +976,13 @@ int Sysdeps<Faccessat>::operator()(int dirfd, const char *path, int mode, int fl
 
         const bool directory = S_ISDIR(info.st_mode);
         if (mode & R_OK)
-            rights = rights | (directory ? AccessRights::LIST : AccessRights::READ);
+            rights = rights | (directory ? AccessRights_LIST : AccessRights_READ);
         if (mode & W_OK)
             rights = rights | (directory
-                ? AccessRights::CREATE | AccessRights::REMOVE
-                : AccessRights::WRITE);
+                ? AccessRights_CREATE | AccessRights_REMOVE
+                : AccessRights_WRITE);
         if (mode & X_OK)
-            rights = rights | (directory ? AccessRights::TRAVERSE : AccessRights::EXECUTE);
+            rights = rights | (directory ? AccessRights_TRAVERSE : AccessRights_EXECUTE);
     }
 
     HandleID handle = 0;
@@ -1050,7 +991,7 @@ int Sysdeps<Faccessat>::operator()(int dirfd, const char *path, int mode, int fl
         return error;
 
     auto result = ::sys_close(handle);
-    return result.error == SysError::Success ? 0 : map_error(result.error);
+    return result.error == SysError_Success ? 0 : map_error(result.error);
 }
 
 namespace {
@@ -1111,26 +1052,14 @@ static int file_at(int fd, bool writing, uintptr_t buffer, size_t count, off_t o
 
     size_t total = 0;
     do {
-        Invocation inv{};
-        inv.tag = Invocation::Tag::Invocation_File;
-        if (writing) {
-            inv.file._0.tag = FileOp::Tag::FileOp_Write;
-            inv.file._0.write.offset = static_cast<uintptr_t>(offset) + total;
-            inv.file._0.write.buffer_ptr = buffer + total;
-            inv.file._0.write.len = count - total;
-        } else {
-            inv.file._0.tag = FileOp::Tag::FileOp_Read;
-            inv.file._0.read.offset = static_cast<uintptr_t>(offset) + total;
-            inv.file._0.read.buffer_ptr = buffer + total;
-            inv.file._0.read.len = count - total;
-        }
-
-        SyscallResult res = sys_invoke(handle, &inv);
-        if (res.error != SysError::Success) {
+        const uintptr_t at = static_cast<uintptr_t>(offset) + total;
+        void *chunk = reinterpret_cast<void *>(buffer + total);
+        SyscallResult res = writing ? sys_write(handle, at, chunk, count - total) : sys_read(handle, at, chunk, count - total);
+        if (res.error != SysError_Success) {
             if (total)
                 break;
             // a socket or another object without offsets
-            return res.error == SysError::UnsupportedOperation ? ESPIPE : map_error(res.error);
+            return res.error == SysError_UnsupportedOperation ? ESPIPE : map_error(res.error);
         }
         if (!res.value)
             break;

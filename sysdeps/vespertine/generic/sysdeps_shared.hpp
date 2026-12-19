@@ -2,8 +2,7 @@
 
 #include "mlibc/sysdeps.hpp"
 #include <mlibc/all-sysdeps.hpp>
-#include <abi/vespertine_abi.hpp>
-#include <abi/flags.hpp>
+#include <abi/vespertine_mlibc.hpp>
 #include <abi-bits/termios.h>
 #include <abi-bits/ioctls.h>
 #include "mlibc/sysdep-tags.hpp"
@@ -79,9 +78,9 @@ int local_monotonic_ns(size_t *now);
 #ifndef MLIBC_BUILDING_RTLD
 // Private signals of the packet cursor event. An error-only poll that found
 // buffered bytes watches cursor_empty so it can resume probing as they drain.
-constexpr uint32_t cursor_readable = Signal::USER_0;
-constexpr uint32_t cursor_error = Signal::USER_1;
-constexpr uint32_t cursor_empty = Signal::USER_2;
+constexpr uint32_t cursor_readable = Signal_USER_0.bits;
+constexpr uint32_t cursor_error = Signal_USER_1.bits;
+constexpr uint32_t cursor_empty = Signal_USER_2.bits;
 
 struct OpenDescription;
 struct PollFdState {

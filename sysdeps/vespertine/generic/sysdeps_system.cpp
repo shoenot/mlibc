@@ -3,7 +3,7 @@
 #include <unistd.h>
 #include <mlibc/page_size.hpp>
 #include "sysdeps_shared.hpp"
-#include "vespertine/system.h"
+#include "vespertine/vespertine.h"
 
 namespace mlibc {
 
@@ -22,24 +22,13 @@ static int read_snapshot(SysInfoSnapshot &snapshot) {
     uintptr_t sysinfo_cap = find_capability(CAP_SYSINFO);
     const bool borrowed = sysinfo_cap != 0;
     if (!borrowed) {
-        int error = resolve_path("/Services/System", AccessRights::READ, &sysinfo_cap);
+        int error = resolve_path("/Services/System", AccessRights_READ, &sysinfo_cap);
         if (error) return error;
     }
 
-    InfoOp op;
-    op.tag = InfoOp::Tag::InfoOp_GetSnapshot;
-    op.get_snapshot = {
-        reinterpret_cast<uintptr_t>(&snapshot),
-        sizeof(snapshot),
-    };
-
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_Info;
-    inv.info._0 = op;
-
-    SyscallResult res = sys_invoke(sysinfo_cap, &inv);
+    SyscallResult res = sys_describe(sysinfo_cap, View_System, &snapshot, sizeof(snapshot));
     if (!borrowed) ::sys_close(sysinfo_cap);
-    if (res.error != SysError::Success) return map_error(res.error);
+    if (res.error != SysError_Success) return map_error(res.error);
 
     if (res.value != sizeof(snapshot) || snapshot.struct_size != sizeof(snapshot) || snapshot.abi_version != 1)
         return EIO;
@@ -103,7 +92,7 @@ int Sysdeps<Sysconf>::operator()(int num, long *ret) {
 }
 
 int Sysdeps<GetEntropy>::operator()(void *buffer, size_t length) {
-    vespertine_status_t status = vespertine_get_random(buffer, length);
+    vespertine_status_t status = vespertine_get_random(static_cast<uint8_t *>(buffer), length);
     if (status != VESPERTINE_OK)
         return map_error(static_cast<SysError>(status));
     return 0;

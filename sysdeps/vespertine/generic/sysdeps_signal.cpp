@@ -28,17 +28,17 @@ struct NativeSignal {
 };
 
 constexpr NativeSignal NATIVE_SIGNALS[] = {
-    {SIGINT, ProcSignal::Interrupt},
-    {SIGTERM, ProcSignal::Terminate},
-    {SIGHUP, ProcSignal::Hangup},
-    {SIGQUIT, ProcSignal::Quit},
-    {SIGCHLD, ProcSignal::ChildExited},
-    {SIGWINCH, ProcSignal::WindowChanged},
+    {SIGINT, ProcSignal_Interrupt},
+    {SIGTERM, ProcSignal_Terminate},
+    {SIGHUP, ProcSignal_Hangup},
+    {SIGQUIT, ProcSignal_Quit},
+    {SIGCHLD, ProcSignal_ChildExited},
+    {SIGWINCH, ProcSignal_WindowChanged},
 };
 
 bool native_for(int sig, ProcSignal *kind) {
     if (sig == SIGKILL) {
-        *kind = ProcSignal::Kill;
+        *kind = ProcSignal_Kill;
         return true;
     }
     for (const auto &entry : NATIVE_SIGNALS) {
@@ -83,7 +83,7 @@ void link_locked(Tcb *thread) {
 struct sigaction g_actions[MAX_SIGNAL + 1];
 // Process-directed signals for which no application thread is eligible.
 uint64_t g_pending;
-HandleID g_receiver = HANDLE_NONE;
+HandleID g_receiver = HandleID_NONE;
 uint64_t g_native_caught;
 
 // While vfork children run on g_vfork_owner's thread, the tables above are the innermost
@@ -141,22 +141,13 @@ int deliver(uint64_t signals, int tid = -1);
 void *signal_thread(void *arg) {
     auto receiver = reinterpret_cast<HandleID>(arg);
     for (;;) {
-        Invocation take{};
-        take.tag = Invocation::Tag::Invocation_Notification;
-        take.notification._0.tag = NotificationOp::Tag::NotificationOp_TakeNotification;
-        SyscallResult taken = sys_invoke(receiver, &take);
-
-        if (taken.error == SysError::WouldBlock) {
-            Invocation wait{};
-            wait.tag = Invocation::Tag::Invocation_Wait;
-            wait.wait._0.tag = WaitOp::Tag::WaitOp_One;
-            wait.wait._0.one._0 = Signal(Signal::READABLE);
-            sys_invoke(receiver, &wait);
-            continue;
-        }
-        if (taken.error != SysError::Success)
+        ProcSignalSet set = ProcSignalSet_EMPTY;
+        SyscallResult taken = sys_take(receiver, &set, sizeof(set), 1, NO_DEADLINE);
+        if (taken.error != SysError_Success)
             return nullptr; // claim released: the process is ending
-        deliver(from_native(static_cast<uint64_t>(taken.value)));
+        if (taken.value == 0)
+            continue;
+        deliver(from_native(set));
     }
 }
 
@@ -185,7 +176,7 @@ int start_receiver_locked(uint64_t native) {
     inv.proc._0.tag = ProcOp::Tag::ProcOp_ClaimNotifications;
     inv.proc._0.claim_notifications.signals = native;
     SyscallResult claim = sys_invoke(g_self_handle, &inv);
-    if (claim.error != SysError::Success)
+    if (claim.error != SysError_Success)
         return map_error(claim.error);
     return start_signal_thread_locked(static_cast<HandleID>(claim.value));
 }
@@ -208,7 +199,7 @@ int sync_native_locked(uint64_t posix) {
     if (native == g_native_caught)
         return 0;
 
-    if (g_receiver == HANDLE_NONE) {
+    if (g_receiver == HandleID_NONE) {
         if (int error = start_receiver_locked(native))
             return error;
     } else if (int error = set_native_mask(g_receiver, native)) {
@@ -332,10 +323,7 @@ int deliver(uint64_t signals, int tid) {
                 for (auto *t = threads; t; t = t->signalNext) {
                     if (t->signalWaitId != waitId)
                         continue;
-                    Invocation inv{};
-                    inv.tag = Invocation::Tag::Invocation_SetEvent;
-                    inv.set_event.signals = Signal::USER_0;
-                    __ensure(sys_invoke(t->signalWaitEvent, &inv).error == SysError::Success);
+                    __ensure(sys_set_event(t->signalWaitEvent, Signal_USER_0.bits).error == SysError_Success);
                     break;
                 }
             }
@@ -353,7 +341,7 @@ int signal_self(int sig, int tid = -1) {
     if (sig == SIGKILL) {
         if (vfork_child_active())
             vfork_child_exit(SIGKILL);
-        return send_native(g_self_handle, ProcSignal::Kill);
+        return send_native(g_self_handle, ProcSignal_Kill);
     }
     return deliver(bit(sig), tid);
 }
@@ -365,7 +353,7 @@ thread_local stack_t t_altstack = {nullptr, SS_DISABLE, 0};
 // ITIMER_REAL: a thread that waits for the deadline and raises SIGALRM in this process.
 // Like raise(), the handler runs on that thread. Re-arming sets the wake event so the
 // thread rereads the deadline.
-constexpr uint32_t TIMER_WAKE = Signal::USER_0;
+constexpr uint32_t TIMER_WAKE = Signal_USER_0.bits;
 
 struct RealTimer {
     FutexLock lock;
@@ -388,11 +376,8 @@ struct timeval ns_timeval(size_t ns) {
     return tv;
 }
 
-int set_timer_wake(Signal signals) {
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_SetEvent;
-    inv.set_event.signals = signals;
-    return map_error(sys_invoke(g_timer.wake, &inv).error);
+int set_timer_wake(uint32_t signals) {
+    return map_error(sys_set_event(g_timer.wake, signals).error);
 }
 
 void *timer_thread(void *) {
@@ -405,7 +390,7 @@ void *timer_thread(void *) {
         }
         // returns at the deadline or when re-armed; a timeout result needs no handling,
         // the clock check below decides
-        WaitItem item{g_timer.wake, TIMER_WAKE, 0};
+        WaitItem item{g_timer.wake, {TIMER_WAKE}, {0}};
         wait_poll_handles(&item, 1, deadline != 0, deadline);
 
         size_t now = 0;
@@ -432,8 +417,8 @@ int start_timer_locked() {
         Invocation inv{};
         inv.tag = Invocation::Tag::Invocation_Local;
         inv.local._0.tag = LocalOp::Tag::LocalOp_CreateEvent;
-        SyscallResult result = sys_invoke(HANDLE_LOCAL, &inv);
-        if (result.error != SysError::Success)
+        SyscallResult result = sys_invoke(HandleID_LOCAL, &inv);
+        if (result.error != SysError_Success)
             return map_error(result.error);
         g_timer.wake = static_cast<HandleID>(result.value);
     }
@@ -560,7 +545,7 @@ void restore_startup_signals(const PosixStartup *startup, HandleID receiver) {
     }
 
     const uint64_t native = to_native(wanted_locked());
-    if (receiver == HANDLE_NONE) {
+    if (receiver == HandleID_NONE) {
         // spawned, or nothing was caught across the exec: claim now if anything needs it
         sync_native_locked(wanted_locked());
         return;
@@ -645,8 +630,8 @@ int begin_signal_wait(SignalWait &w, const sigset_t *mask) {
     Invocation inv{};
     inv.tag = Invocation::Tag::Invocation_Local;
     inv.local._0.tag = LocalOp::Tag::LocalOp_CreateEvent;
-    auto result = sys_invoke(HANDLE_LOCAL, &inv);
-    if (result.error != SysError::Success)
+    auto result = sys_invoke(HandleID_LOCAL, &inv);
+    if (result.error != SysError_Success)
         return map_error(result.error);
     w.event = static_cast<HandleID>(result.value);
     uint64_t ready;

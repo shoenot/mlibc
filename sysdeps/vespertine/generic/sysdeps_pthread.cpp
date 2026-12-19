@@ -71,7 +71,7 @@ int Sysdeps<ManagedThreadCreate>::operator()(void *ptr, void *entry, void *arg,
     };
 
     auto spawn = sys_invoke(g_self_handle, &inv);
-    if (spawn.error == SysError::OutOfMemory || spawn.error == SysError::PoolExhausted)
+    if (spawn.error == SysError_OutOfMemory || spawn.error == SysError_PoolExhausted)
         return EAGAIN;
     if (auto error = map_error(spawn.error))
         return error;
@@ -80,7 +80,7 @@ int Sysdeps<ManagedThreadCreate>::operator()(void *ptr, void *entry, void *arg,
     auto id = invokeThread(handle, ThreadOp::ThreadOp_GetID);
     auto tid = &tcb->tid;
     // The futex mutex word reserves the high bits for flags.
-    if (id.error != SysError::Success || !id.value || id.value > FutexLock::ownerMask) {
+    if (id.error != SysError_Success || !id.value || id.value > FutexLock::ownerMask) {
         __atomic_store_n(tid, -1, __ATOMIC_RELEASE);
         sys_futex_wake(reinterpret_cast<uintptr_t>(tid), 1);
         invokeThread(handle, ThreadOp::ThreadOp_Join);

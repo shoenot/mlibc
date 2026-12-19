@@ -7,7 +7,7 @@ HandleID g_cwd_handle = VESPERTINE_HANDLE_CWD;
 mode_t g_umask = 022;
 HandleID g_self_handle = VESPERTINE_HANDLE_SELF;
 HandleID g_sink_handle = VESPERTINE_HANDLE_SINK;
-HandleID g_report_handle = HANDLE_NONE;
+HandleID g_report_handle = HandleID_NONE;
 HandleID g_mem_pool = VESPERTINE_HANDLE_MEMORY_POOL;
 
 static HandleID bootstrap_fds[STATIC_FD_BOOTSTRAP_CAP] = {0, 0, 0};
@@ -18,33 +18,33 @@ size_t *g_fd_dir_offsets = bootstrap_fd_dir_offsets;
 
 int map_error(SysError err) {
     switch(err) {
-        case SysError::Success:                 return 0;
-        case SysError::OutOfMemory:             return ENOMEM;
-        case SysError::PoolExhausted:           return ENOMEM;
-        case SysError::BadAddress:              return EFAULT;
-        case SysError::InvalidHandle:           return EBADF;
-        case SysError::AccessDenied:            return EACCES;
-        case SysError::InvalidArgument:         return EINVAL;
-        case SysError::WouldBlock:              return EAGAIN;
-        case SysError::InvalidPointer:          return EFAULT;
-        case SysError::NotFound:                return ENOENT;
-        case SysError::NotMapped:               return ENOMEM;
-        case SysError::NoSpace:                 return ENOSPC;
-        case SysError::Io:                      return EIO;
-        case SysError::NameTooLong:             return ENAMETOOLONG;
-        case SysError::InvalidEncoding:         return EILSEQ;
-        case SysError::UnsupportedOperation:    return ENOTSUP;
-        case SysError::UnknownSyscall:          return ENOSYS;
-        case SysError::ThreadSpawnFail:         return EAGAIN;
-        case SysError::BufferFull:              return ENOBUFS;
-        case SysError::IsDirectory:             return EISDIR;
-        case SysError::DirectoryNotEmpty:       return ENOTEMPTY;
-        case SysError::NotDirectory:            return ENOTDIR;
-        case SysError::CrossDeviceLink:         return EXDEV;
-        case SysError::BrokenPipe:              return EPIPE;
-        case SysError::TypeMismatch:            return EINVAL;
-        case SysError::TextBusy:                return ETXTBSY;
-        case SysError::NotExecutable:           return ENOEXEC;
+        case SysError_Success:                 return 0;
+        case SysError_OutOfMemory:             return ENOMEM;
+        case SysError_PoolExhausted:           return ENOMEM;
+        case SysError_BadAddress:              return EFAULT;
+        case SysError_InvalidHandle:           return EBADF;
+        case SysError_AccessDenied:            return EACCES;
+        case SysError_InvalidArgument:         return EINVAL;
+        case SysError_WouldBlock:              return EAGAIN;
+        case SysError_InvalidPointer:          return EFAULT;
+        case SysError_NotFound:                return ENOENT;
+        case SysError_NotMapped:               return ENOMEM;
+        case SysError_NoSpace:                 return ENOSPC;
+        case SysError_Io:                      return EIO;
+        case SysError_NameTooLong:             return ENAMETOOLONG;
+        case SysError_InvalidEncoding:         return EILSEQ;
+        case SysError_UnsupportedOperation:    return ENOTSUP;
+        case SysError_UnknownSyscall:          return ENOSYS;
+        case SysError_ThreadSpawnFail:         return EAGAIN;
+        case SysError_BufferFull:              return ENOBUFS;
+        case SysError_IsDirectory:             return EISDIR;
+        case SysError_DirectoryNotEmpty:       return ENOTEMPTY;
+        case SysError_NotDirectory:            return ENOTDIR;
+        case SysError_CrossDeviceLink:         return EXDEV;
+        case SysError_BrokenPipe:              return EPIPE;
+        case SysError_TypeMismatch:            return EINVAL;
+        case SysError_TextBusy:                return ETXTBSY;
+        case SysError_NotExecutable:           return ENOEXEC;
         default:                                return EIO;
     }
 }
@@ -80,7 +80,7 @@ static ProcessInitPackage *find_init_package(uintptr_t *stack) {
 extern "C" [[gnu::weak]] uintptr_t *entryStack;
 
 static bool present(HandleID handle) {
-    return handle != 0 && handle != HANDLE_NONE;
+    return handle != 0 && handle != HandleID_NONE;
 }
 
 void ensure_handles() {
@@ -121,6 +121,7 @@ void ensure_handles() {
 #endif
             }
 
+            bool inherited[STATIC_FD_BOOTSTRAP_CAP] = {};
             // fds a POSIX parent passed down, tagged CAP_FD_BASE + (kind << 12) + fd
             for (size_t i = 0; i < pkg->capabilities_len; i++) {
                 const CapabilityGrant &grant = pkg->capabilities_ptr[i];
@@ -129,11 +130,17 @@ void ensure_handles() {
                 const size_t offset = grant.capability - CAP_FD_BASE;
                 const int fd = static_cast<int>(offset & 0xfff);
                 const size_t kind = offset >> 12;
-                const bool readable = grant.rights.bits & AccessRights::READ;
-                const bool writable = grant.rights.bits & AccessRights::WRITE;
+                const bool readable = static_cast<bool>(grant.rights & AccessRights_READ);
+                const bool writable = static_cast<bool>(grant.rights & AccessRights_WRITE);
                 const int access = readable && writable ? O_RDWR : writable ? O_WRONLY : O_RDONLY;
 
-                close_fd_slot(fd);
+                // Attachment tags are opaque to Dawn. Never displace stdio or another inherited fd.
+                if (fd < 3 || fd >= STATIC_FD_BOOTSTRAP_CAP || inherited[fd] ||
+                    (!readable && !writable) || (grant.rights & ~(AccessRights_READ | AccessRights_WRITE)) ||
+                    (kind == FD_PIPELINE_INPUT && writable) || (kind == FD_PIPELINE_OUTPUT && readable) ||
+                    (kind != FD_PLAIN && kind != FD_PIPELINE_INPUT && kind != FD_PIPELINE_OUTPUT))
+                    continue;
+                inherited[fd] = true;
                 if (attach_owned_fd(fd, grant.id, access))
                     continue;
 #ifndef MLIBC_BUILDING_RTLD

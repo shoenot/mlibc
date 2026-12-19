@@ -68,7 +68,7 @@ void Sysdeps<LibcLog>::operator()(const char *message) {
             0, 0,   // no display
             reinterpret_cast<uintptr_t>(message), remaining,
         };
-        if (sys_invoke(handle, &inv).error == SysError::Success)
+        if (sys_invoke(handle, &inv).error == SysError_Success)
             return;
     }
 #endif

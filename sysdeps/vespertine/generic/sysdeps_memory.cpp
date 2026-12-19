@@ -13,11 +13,11 @@ static int allocate_vmo(size_t size, HandleID *out) {
         inv.mem_pool._0 = op;
 
         SyscallResult result = sys_invoke(g_mem_pool, &inv);
-        if (result.error == SysError::Success) {
+        if (result.error == SysError_Success) {
             *out = result.value;
             return 0;
         }
-        if (result.error != SysError::PoolExhausted)
+        if (result.error != SysError_PoolExhausted)
             return map_error(result.error);
 
         MemPoolOp expand{};
@@ -26,7 +26,7 @@ static int allocate_vmo(size_t size, HandleID *out) {
         inv.mem_pool._0 = expand;
 
         result = sys_invoke(g_mem_pool, &inv);
-        if (result.error != SysError::Success)
+        if (result.error != SysError_Success)
             return map_error(result.error);
     }
 }
@@ -69,7 +69,7 @@ static int map_vmo(
     inv.vmo._0 = op;
 
     SyscallResult result = sys_invoke(vmo, &inv);
-    if (result.error != SysError::Success)
+    if (result.error != SysError_Success)
         return map_error(result.error);
 
     *out = reinterpret_cast<void *>(result.value);
@@ -172,7 +172,7 @@ int Sysdeps<VmMap>::operator()(
         file_inv.file._0 = file_op;
 
         SyscallResult result = sys_invoke(file, &file_inv);
-        if (result.error != SysError::Success)
+        if (result.error != SysError_Success)
             return map_error(result.error);
 
         vmo = result.value;

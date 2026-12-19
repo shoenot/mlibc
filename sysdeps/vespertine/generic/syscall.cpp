@@ -15,7 +15,7 @@ SyscallResult sys_invoke(HandleID handle, const void *op) {
     );
 
     if (ret == 0) {
-        return {payload, SysError::Success};
+        return {payload, SysError_Success};
     } else {
         return {0, static_cast<SysError>(ret)};
     }
@@ -32,7 +32,7 @@ SyscallResult sys_close(HandleID handle) {
     );
 
     if (ret == 0) {
-        return {0, SysError::Success};
+        return {0, SysError_Success};
     } else {
         return {0, static_cast<SysError>(ret)};
     }

@@ -8,6 +8,10 @@
 #include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include "vespertine/vespertine.h"
+
+static_assert(sizeof(vespertine_launch_grant) == 24);
+static_assert(sizeof(vespertine_launch) == 168);
 #endif
 
 namespace mlibc {
@@ -15,11 +19,7 @@ namespace mlibc {
 namespace {
 
 int proc_info(HandleID process, ProcInfo *info) {
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_Proc;
-    inv.proc._0.tag = ProcOp::Tag::ProcOp_GetInfo;
-    inv.proc._0.get_info.info_ptr = reinterpret_cast<uintptr_t>(info);
-    return map_error(sys_invoke(process, &inv).error);
+    return map_error(sys_describe(process, View_Process, info, sizeof(*info)).error);
 }
 
 } // namespace
@@ -88,9 +88,8 @@ pid_t Sysdeps<GetPpid>::operator()() {
     return parent_pid;
 }
 
-// Processes are created directly, never forked. A spawn needs CAP_SPAWN: a process
-// manager handle with CREATE only. The kernel attenuates everything the child gets
-// (view, cwd, fds) from handles we hold, and charges its memory to our pool.
+// Dawn creates children suspended. Keep the process handle for waitpid and kill.
+// Only an in-place exec invokes the kernel image replacement operation directly.
 
 namespace {
 
@@ -101,7 +100,7 @@ constexpr size_t MAX_PHDRS = 64;
 
 struct Child {
     pid_t pid;
-    // HANDLE_NONE for a vfork child that ended before it became a process
+    // HandleID_NONE for a vfork child that ended before it became a process
     HandleID handle;
     // that child's wait status
     int status;
@@ -139,21 +138,17 @@ pid_t tty_pgrp;
 pid_t pending_pgids[VFORK_DEPTH_MAX];
 
 HandleID own_group() {
-    return g_init_pkg ? g_init_pkg->task_group_handle : HANDLE_NONE;
+    return g_init_pkg ? g_init_pkg->task_group_handle : HandleID_NONE;
 }
 
 int group_info(HandleID group, TaskGroupInfo *info) {
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_TaskGroup;
-    inv.task_group._0.tag = TaskGroupOp::Tag::TaskGroupOp_GetInfo;
-    inv.task_group._0.get_info.info_ptr = reinterpret_cast<uintptr_t>(info);
-    return map_error(sys_invoke(group, &inv).error);
+    return map_error(sys_describe(group, View_TaskGroup, info, sizeof(*info)).error);
 }
 
 pid_t own_pgid() {
     TaskGroupInfo info{};
     const HandleID group = own_group();
-    if (group == HANDLE_NONE || group_info(group, &info) || !info.leader)
+    if (group == HandleID_NONE || group_info(group, &info) || !info.leader)
         return self_info().pid;
     return static_cast<pid_t>(info.leader);
 }
@@ -162,8 +157,8 @@ int create_group(HandleID *group) {
     Invocation inv{};
     inv.tag = Invocation::Tag::Invocation_Local;
     inv.local._0.tag = LocalOp::Tag::LocalOp_CreateTaskGroup;
-    SyscallResult result = sys_invoke(HANDLE_LOCAL, &inv);
-    if (result.error != SysError::Success)
+    SyscallResult result = sys_invoke(HandleID_LOCAL, &inv);
+    if (result.error != SysError_Success)
         return map_error(result.error);
     *group = result.value;
     return 0;
@@ -190,7 +185,7 @@ bool group_closed(HandleID group) {
 }
 
 int find_group_locked(pid_t pgid, HandleID *group) {
-    if (own_group() != HANDLE_NONE && own_pgid() == pgid) {
+    if (own_group() != HandleID_NONE && own_pgid() == pgid) {
         *group = own_group();
         return 0;
     }
@@ -255,9 +250,16 @@ struct ChildFd {
 
 ChildFd child_fds[MAX_CHILD_FDS];
 int opened_fds[MAX_CHILD_FDS];
-// spawn: one per inherited fd from 3 up, plus spawn. execve adds our children and the
-// capabilities we were started with.
-CapabilityGrant grants[SPAWN_GRANTS_MAX];
+uint8_t adapter_data[4096];
+vespertine_launch_grant offers[MAX_CHILD_FDS - 3 + 2];
+// execve also needs the existing children and startup capabilities.
+GrantRequest grants[SPAWN_GRANTS_MAX];
+
+GrantRequest inherit_grant(const CapabilityGrant &grant) {
+    return {grant.id, grant.rights, grant.descendant_rights, GrantMode_Inherit,
+            Delegation_Inheritable, {}, grant.capability};
+}
+
 static_assert(MAX_CHILD_FDS - 3 + MAX_CHILDREN + 1 <= SPAWN_GRANTS_MAX);
 static_assert(MAX_CHILDREN <= POSIX_STARTUP_FINISHED_MAX);
 static_assert(CAP_CHILD_BASE + MAX_CHILDREN <= CAP_CHILD_END);
@@ -265,12 +267,8 @@ PosixStartup startup_blob;
 unsigned char phdr_table[PHDR_SIZE * MAX_PHDRS];
 
 int read_at(HandleID file, size_t offset, void *buffer, size_t len) {
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_File;
-    inv.file._0.tag = FileOp::Tag::FileOp_Read;
-    inv.file._0.read = {offset, reinterpret_cast<uintptr_t>(buffer), len};
-    SyscallResult result = sys_invoke(file, &inv);
-    if (result.error != SysError::Success)
+    SyscallResult result = sys_read(file, offset, buffer, len);
+    if (result.error != SysError_Success)
         return map_error(result.error);
     return result.value == len ? 0 : ENOEXEC;
 }
@@ -363,11 +361,11 @@ void exec_path_of(const char *found, char *out, size_t size) {
 
 // posix_spawnp searches the caller's PATH, and only for a name without a slash.
 // exec_path gets the path that matched, for AT_EXECFN.
-int find_executable(const char *path, bool search, HandleID *image, char *exec_path, size_t exec_path_size) {
-    const AccessRights rights = AccessRights::READ | AccessRights::EXECUTE;
+int find_executable(const char *path, bool search, HandleID cwd, HandleID *image, char *exec_path, size_t exec_path_size) {
+    const AccessRights rights = AccessRights_READ | AccessRights_EXECUTE;
     if (!search || strchr(path, '/')) {
-        int error = resolve_path(path, rights, image);
-        if (!error)
+        int error = resolve_path_from(path, cwd, rights, image);
+        if (!error && exec_path)
             exec_path_of(path, exec_path, exec_path_size);
         return error;
     }
@@ -378,7 +376,7 @@ int find_executable(const char *path, bool search, HandleID *image, char *exec_p
 
     // like execvp: a directory we couldn't search beats "not found"
     int last = ENOENT;
-    char candidate[512];
+    char candidate[EXEC_PATH_MAX + 1];
     while (true) {
         const char *end = strchrnul(dirs, ':');
         const size_t len = end - dirs;
@@ -389,9 +387,10 @@ int find_executable(const char *path, bool search, HandleID *image, char *exec_p
             memcpy(candidate, dir, dir_len);
             candidate[dir_len] = '/';
             strcpy(candidate + dir_len + 1, path);
-            int error = resolve_path(candidate, rights, image);
+            int error = resolve_path_from(candidate, cwd, rights, image);
             if (!error) {
-                exec_path_of(candidate, exec_path, exec_path_size);
+                if (exec_path)
+                    exec_path_of(candidate, exec_path, exec_path_size);
                 return 0;
             }
             if (error != ENOENT && error != ENOTDIR)
@@ -405,25 +404,25 @@ int find_executable(const char *path, bool search, HandleID *image, char *exec_p
 
 AccessRights fd_rights(const FdView &view) {
     if (view.pipeline_input)
-        return AccessRights::READ;
+        return AccessRights_READ;
     if (view.pipeline_output)
-        return AccessRights::WRITE;
+        return AccessRights_WRITE;
     switch (view.status_flags & O_ACCMODE) {
-    case O_WRONLY: return AccessRights::WRITE;
-    case O_RDWR: return AccessRights::READ | AccessRights::WRITE;
-    default: return AccessRights::READ;
+    case O_WRONLY: return AccessRights_WRITE;
+    case O_RDWR: return AccessRights_READ | AccessRights_WRITE;
+    default: return AccessRights_READ;
     }
 }
 
 // The POSIX view of a native termination record.
 int posix_signal_of(uint32_t kind) {
     switch (static_cast<ProcSignal>(kind)) {
-    case ProcSignal::Interrupt: return SIGINT;
-    case ProcSignal::Terminate: return SIGTERM;
-    case ProcSignal::Hangup: return SIGHUP;
-    case ProcSignal::Quit: return SIGQUIT;
-    case ProcSignal::ChildExited: return SIGCHLD;
-    case ProcSignal::WindowChanged: return SIGWINCH;
+    case ProcSignal_Interrupt: return SIGINT;
+    case ProcSignal_Terminate: return SIGTERM;
+    case ProcSignal_Hangup: return SIGHUP;
+    case ProcSignal_Quit: return SIGQUIT;
+    case ProcSignal_ChildExited: return SIGCHLD;
+    case ProcSignal_WindowChanged: return SIGWINCH;
     default: return SIGKILL;
     }
 }
@@ -434,14 +433,14 @@ int posix_signal_of_fault(uint32_t fault) {
 
 int encode_status(const ProcInfo &info) {
     switch (info.term_reason) {
-    case ProcTermReason::Exited:
+    case ProcTermReason_Exited:
         return (info.term_code & 0xff) << 8;
-    case ProcTermReason::TerminatedBySignal:
+    case ProcTermReason_TerminatedBySignal:
         return posix_signal_of(info.term_code);
-    case ProcTermReason::Aborted:
+    case ProcTermReason_Aborted:
         // mlibc aborts with the POSIX signal it died of; other runtimes pass 0.
         return info.term_code > 0 && info.term_code < _NSIG ? info.term_code : SIGABRT;
-    case ProcTermReason::Faulted:
+    case ProcTermReason_Faulted:
         return posix_signal_of_fault(info.term_code);
     default:
         return SIGKILL;
@@ -449,14 +448,9 @@ int encode_status(const ProcInfo &info) {
 }
 
 int open_child_cwd(HandleID from, const char *path, size_t len, HandleID *cwd) {
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_Directory;
-    inv.directory._0.tag = DirectoryOp::Tag::DirectoryOp_OpenDirectory;
-    inv.directory._0.open_directory = {
-        from, reinterpret_cast<uintptr_t>(path), len, AccessRights::TRAVERSE, AccessRights(0),
-    };
-    SyscallResult result = sys_invoke(g_root_handle, &inv);
-    if (result.error != SysError::Success)
+    SyscallResult result = sys_open_any(g_root_handle, from, path, len, ACCEPT_DIRECTORY,
+            AccessRights{0}, AccessRights{0}, AccessRights_TRAVERSE, AccessRights{0});
+    if (result.error != SysError_Success)
         return map_error(result.error);
     *cwd = result.value;
     return 0;
@@ -466,7 +460,7 @@ int open_child_cwd(HandleID from, const char *path, size_t len, HandleID *cwd) {
 // every other fd. Standard channels must be pipelines or regular files.
 int collect_fds(HandleID stdio[3], size_t *grant_count) {
     for (int fd = 0; fd < 3; fd++) {
-        stdio[fd] = HANDLE_NONE;
+        stdio[fd] = HandleID_NONE;
         if (!child_fds[fd].set)
             continue;
         const FdView &view = child_fds[fd].view;
@@ -485,7 +479,7 @@ int collect_fds(HandleID stdio[3], size_t *grant_count) {
         const size_t kind = view.pipeline_input ? FD_PIPELINE_INPUT
                           : view.pipeline_output ? FD_PIPELINE_OUTPUT
                           : FD_PLAIN;
-        grants[count++] = {view.handle, fd_rights(view), AccessRights(0), CAP_FD_BASE + (kind << 12) + fd};
+        grants[count++] = inherit_grant({view.handle, fd_rights(view), AccessRights(0), CAP_FD_BASE + (kind << 12) + fd});
     }
     *grant_count = count;
     return 0;
@@ -507,18 +501,18 @@ int pack_strings(char *const argv[], char *const envp[], char **strings, size_t 
     return 0;
 }
 
-// The executable and, for a dynamic one, its interpreter. Both stay HANDLE_NONE or 0 when
+// The executable and, for a dynamic one, its interpreter. Both stay HandleID_NONE or 0 when
 // they aren't opened.
 int open_image(const char *path, bool search, HandleID *image, HandleID *interpreter,
                char *exec_path, size_t exec_path_size) {
     char interpreter_path[256];
-    if (int error = find_executable(path, search, image, exec_path, exec_path_size))
+    if (int error = find_executable(path, search, g_cwd_handle, image, exec_path, exec_path_size))
         return error;
     if (int error = interpreter_of(*image, interpreter_path, sizeof interpreter_path))
         return error;
     if (!interpreter_path[0])
         return 0;
-    return resolve_path(interpreter_path, AccessRights::READ | AccessRights::EXECUTE, interpreter);
+    return resolve_path(interpreter_path, AccessRights_READ | AccessRights_EXECUTE, interpreter);
 }
 
 // Bytes of startup_blob in use.
@@ -533,13 +527,46 @@ void begin_startup_blob() {
     startup_blob.umask = g_umask;
 }
 
-// Applies the file actions to a model of the child's fd table, starting from our
-// own minus close-on-exec, then spawns the child with that table.
+// Called with groups_lock held. Register before resuming, and roll back while
+// children_lock still protects the entry if the resume fails.
+int adopt_child(HandleID process, GroupChoice &group, pid_t *pid) {
+    ProcInfo info{};
+    int error = proc_info(process, &info);
+    if (!error) {
+        auto child = static_cast<pid_t>(info.pid);
+        if (group.fresh)
+            group.pgid = child;
+        children_lock.lock();
+        if (child_count < MAX_CHILDREN) {
+            children[child_count++] = {child, process, 0, group.pgid};
+            Invocation resume{};
+            resume.tag = Invocation::Tag::Invocation_Proc;
+            resume.proc._0.tag = ProcOp::Tag::ProcOp_ResumeAsChild;
+            error = map_error(sys_invoke(process, &resume).error);
+            if (error)
+                --child_count;
+            else
+                *pid = child;
+        } else {
+            error = EAGAIN;
+        }
+        children_lock.unlock();
+    }
+    if (error) {
+        sys_terminate(process, 0);
+        sys_close(process);
+    } else if (group.fresh) {
+        remember_group_locked(group.pgid, group.handle);
+    }
+    return error;
+}
+
+// File actions operate on a private model. CLOEXEC takes effect afterwards.
 int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
                  const posix_spawnattr_t *attrs, char *const argv[], char *const envp[], bool search,
                  pid_t pgid) {
-    const HandleID procman = find_capability(CAP_SPAWN);
-    if (procman == 0 || procman == HANDLE_NONE)
+    const HandleID launcher = find_capability(CAP_LAUNCHER_CONNECT);
+    if (!g_init_pkg || !launcher || launcher == HandleID_NONE)
         return EPERM;
 
     // The child inherits our mask and ignored signals through the startup blob.
@@ -574,19 +601,15 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
         child_fds[fd].set = describe_fd(fd, &child_fds[fd].view);
 
     size_t opened_count = 0;
-    HandleID cwd = HANDLE_NONE;
-    HandleID image = HANDLE_NONE;
-    HandleID interpreter = HANDLE_NONE;
-    char *strings = nullptr;
+    HandleID cwd = HandleID_NONE;
+    HandleID image = HandleID_NONE;
     auto release = [&] {
-        free(strings);
         for (size_t i = 0; i < opened_count; i++)
             close_fd_slot(opened_fds[i]);
-        // resolve_path leaves 0 behind when it fails, and handle 0 is our root
-        for (HandleID handle : {cwd, image, interpreter}) {
-            if (handle != HANDLE_NONE && handle != 0)
-                sys_close(handle);
-        }
+        if (cwd != HandleID_NONE)
+            sys_close(cwd);
+        if (image && image != HandleID_NONE)
+            sys_close(image);
     };
 
     int error = 0;
@@ -613,8 +636,12 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
                 break;
             case FDOP_OPEN: {
                 // a relative path after a chdir action is relative to the child's cwd
-                if (cwd != HANDLE_NONE && op.path.data()[0] != '/') {
+                if (cwd != HandleID_NONE && op.path.data()[0] != '/') {
                     error = ENOTSUP;
+                    break;
+                }
+                if (opened_count == MAX_CHILD_FDS) {
+                    error = EMFILE;
                     break;
                 }
                 int fd;
@@ -627,9 +654,9 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
             }
             case FDOP_CHDIR: {
                 HandleID next;
-                if ((error = open_child_cwd(cwd != HANDLE_NONE ? cwd : g_cwd_handle, op.path.data(), op.path.size(), &next)))
+                if ((error = open_child_cwd(cwd != HandleID_NONE ? cwd : g_cwd_handle, op.path.data(), op.path.size(), &next)))
                     break;
-                if (cwd != HANDLE_NONE)
+                if (cwd != HandleID_NONE)
                     sys_close(cwd);
                 cwd = next;
                 break;
@@ -653,113 +680,85 @@ int spawn_locked(pid_t *pid, const char *path, const posix_spawn_file_actions_t 
             child_fds[fd].set = false;
     }
 
-    char exec_path[EXEC_PATH_MAX];
+    const HandleID start = cwd == HandleID_NONE ? g_cwd_handle : cwd;
     HandleID stdio[3];
-    size_t grant_count = 0;
-    size_t args_len = 0, env_len = 0;
-    if ((error = collect_fds(stdio, &grant_count)) ||
-        (error = pack_strings(argv, envp, &strings, &args_len, &env_len)) ||
-        (error = open_image(path, search, &image, &interpreter, exec_path, sizeof exec_path))) {
+    size_t count = 0;
+    if ((error = collect_fds(stdio, &count)) ||
+        (error = find_executable(path, search, start, &image, nullptr, 0))) {
         release();
         return error;
     }
 
-    // children can spawn too, and a child can never reach anything we can't
-    grants[grant_count++] = {procman, AccessRights::CREATE, AccessRights(0), CAP_SPAWN};
+    for (size_t i = 0; i < count; ++i)
+        offers[i] = {grants[i].id, grants[i].capability, grants[i].rights.bits};
+    for (CapabilityID tag : {CAP_APP_TERM_REQUEST, CAP_APP_TERM_REPLY}) {
+        if (HandleID id = find_capability(tag); id && id != HandleID_NONE) {
+            const uint8_t rights = (tag == CAP_APP_TERM_REQUEST ? AccessRights_WRITE : AccessRights_READ).bits;
+            offers[count++] = {id, tag, rights};
+        }
+    }
 
-    groups_lock.lock();
-    GroupChoice group;
-    if ((error = choose_group_locked(pgid, &group))) {
-        groups_lock.unlock();
-        release();
-        return error;
+    // Posixer mode 1 requests a replacement, including an explicitly empty env.
+    adapter_data[0] = 1;
+    size_t bytes = 1;
+    for (size_t i = 0; envp && envp[i]; ++i) {
+        const char *entry = envp[i];
+        const size_t available = sizeof(adapter_data) - bytes;
+        const size_t len = strnlen(entry, available);
+        if (len == available) {
+            release();
+            return E2BIG;
+        }
+        memcpy(adapter_data + bytes, entry, len + 1);
+        bytes += len + 1;
     }
 
     const char *slash = strrchr(path, '/');
-    const char *name = slash ? slash + 1 : path;
-    // our startup cwd carries the rights we were given; one from chdir is a traverse-only position
-    const bool startup_cwd = cwd == HANDLE_NONE && g_cwd_handle == VESPERTINE_HANDLE_CWD;
-
-    SpawnRequest req{};
-    req.root_handle = g_root_handle;
-    req.root_rights = g_init_pkg->root_rights;
-    req.root_descendant_rights = g_init_pkg->root_descendant_rights;
-    req.cwd_rights = startup_cwd ? g_init_pkg->cwd_rights : AccessRights(AccessRights::TRAVERSE);
-    req.cwd_descendant_rights = startup_cwd ? g_init_pkg->cwd_descendant_rights : AccessRights(0);
-    req.start_suspended = false;
-    req.has_descendant_grants = true;
-    req.credentials.tag = SpawnCredentials::Tag::SpawnCredentials_Inherit;
-    req.pool = g_mem_pool;
-    req.task_group = group.handle;
-
-    ImageRequest &img = req.image;
-    img.name_ptr = reinterpret_cast<uintptr_t>(name);
-    img.name_len = strnlen(name, PROC_NAME_LEN_MAX);
-    img.exec_handle = image;
-    img.interpreter = interpreter;
-    img.cwd_handle = cwd != HANDLE_NONE ? cwd : g_cwd_handle;
-    img.source = stdio[0];
-    img.sink = stdio[1];
-    img.report = stdio[2];
-    img.capabilities_ptr = reinterpret_cast<uintptr_t>(grants);
-    img.capabilities_len = grant_count;
-    img.args_buffer_ptr = reinterpret_cast<uintptr_t>(strings);
-    img.args_buffer_len = args_len;
-    img.env_buffer_ptr = reinterpret_cast<uintptr_t>(strings + args_len);
-    img.env_buffer_len = env_len;
-    img.startup_ptr = reinterpret_cast<uintptr_t>(&startup_blob);
-    img.startup_len = startup_size();
-    img.caught = startup_native_caught(startup_blob);
-    img.exec_path_ptr = reinterpret_cast<uintptr_t>(exec_path);
-    img.exec_path_len = strlen(exec_path);
-
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_ProcessManager;
-    inv.process_manager._0.tag = ProcManOp::Tag::ProcManOp_Spawn;
-    inv.process_manager._0.spawn.request_ptr = reinterpret_cast<uintptr_t>(&req);
-    inv.process_manager._0.spawn.request_len = sizeof(req);
-
-    SyscallResult result = sys_invoke(procman, &inv);
-    release();
-    if (result.error != SysError::Success) {
-        if (group.fresh)
-            sys_close(group.handle);
-        groups_lock.unlock();
-        return map_error(result.error);
+    const bool initial = start == VESPERTINE_HANDLE_CWD;
+    vespertine_launch req{};
+    req.launcher = launcher;
+    req.executable = image;
+    req.name = slash ? slash + 1 : path;
+    req.invocation_name = argv ? argv[0] : nullptr;
+    if (req.invocation_name) {
+        req.arguments = argv + 1;
+        while (req.arguments[req.argument_count])
+            ++req.argument_count;
     }
+    req.root = g_root_handle;
+    req.root_rights = g_init_pkg->root_rights.bits;
+    req.root_below = g_init_pkg->root_descendant_rights.bits;
+    req.cwd = start;
+    req.cwd_rights = initial ? g_init_pkg->cwd_rights.bits : AccessRights_TRAVERSE.bits;
+    req.cwd_below = initial ? g_init_pkg->cwd_descendant_rights.bits : 0;
+    req.source = stdio[0];
+    req.sink = stdio[1];
+    req.report = stdio[2];
+    req.grants = offers;
+    req.grant_count = count;
+    req.runtime = "mlibc";
+    req.adapter_data = adapter_data;
+    req.adapter_len = bytes;
+    req.startup = reinterpret_cast<const uint8_t *>(&startup_blob);
+    req.startup_len = startup_size();
+    req.caught = startup_native_caught(startup_blob);
 
-    const HandleID process = result.value;
-    ProcInfo info{};
-    if ((error = proc_info(process, &info))) {
-        if (group.fresh)
+    groups_lock.lock();
+    GroupChoice group;
+    error = choose_group_locked(pgid, &group);
+    if (!error) {
+        req.group = group.handle;
+        HandleID process = HandleID_NONE;
+        const auto result = static_cast<SysError>(vespertine_launch_suspended(&req, sizeof(req), &process));
+        error = result == SysError_BufferFull ? E2BIG : map_error(result);
+        if (!error)
+            error = adopt_child(process, group, pid);
+        if (error && group.fresh)
             sys_close(group.handle);
-        groups_lock.unlock();
-        sys_close(process);
-        return error;
-    }
-    if (group.fresh) {
-        group.pgid = static_cast<pid_t>(info.pid);
-        remember_group_locked(group.pgid, group.handle);
     }
     groups_lock.unlock();
-
-    children_lock.lock();
-    if (child_count == MAX_CHILDREN) {
-        children_lock.unlock();
-        // nobody could wait for it, so don't leave it running
-        Invocation terminate{};
-        terminate.tag = Invocation::Tag::Invocation_Proc;
-        terminate.proc._0.tag = ProcOp::Tag::ProcOp_Terminate;
-        terminate.proc._0.terminate.reason = 0;
-        sys_invoke(process, &terminate);
-        sys_close(process);
-        return EAGAIN;
-    }
-    children[child_count++] = {static_cast<pid_t>(info.pid), process, 0, group.pgid};
-    children_lock.unlock();
-
-    *pid = static_cast<pid_t>(info.pid);
-    return 0;
+    release();
+    return error;
 }
 
 int spawn_native(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
@@ -781,14 +780,14 @@ int exec_locked(const char *path, char *const argv[], char *const envp[]) {
     for (int fd = 0; fd < MAX_CHILD_FDS; fd++)
         child_fds[fd].set = describe_fd(fd, &child_fds[fd].view) && !child_fds[fd].view.cloexec;
 
-    HandleID image = HANDLE_NONE;
-    HandleID interpreter = HANDLE_NONE;
+    HandleID image = HandleID_NONE;
+    HandleID interpreter = HandleID_NONE;
     char *strings = nullptr;
     auto release = [&] {
         free(strings);
         // resolve_path leaves 0 behind when it fails, and handle 0 is our root
         for (HandleID handle : {image, interpreter}) {
-            if (handle != HANDLE_NONE && handle != 0)
+            if (handle != HandleID_NONE && handle != 0)
                 sys_close(handle);
         }
     };
@@ -812,18 +811,18 @@ int exec_locked(const char *path, char *const argv[], char *const envp[]) {
 
     children_lock.lock();
     for (size_t i = 0; i < child_count; i++) {
-        if (children[i].handle == HANDLE_NONE) {
+        if (children[i].handle == HandleID_NONE) {
             auto &finished = startup_blob.finished[startup_blob.finished_count++];
             finished.pid = children[i].pid;
             finished.status = children[i].status;
         } else {
-            grants[grant_count++] = {children[i].handle, AccessRights::READ | AccessRights::WRITE,
-                                     AccessRights(0), CAP_CHILD_BASE + i};
+            grants[grant_count++] = inherit_grant({children[i].handle, AccessRights_READ | AccessRights_WRITE,
+                                     AccessRights(0), CAP_CHILD_BASE + i});
         }
     }
     children_lock.unlock();
 
-    // The capabilities we were started with, other than fds: the process keeps its authority.
+    // The capabilities we were started with, other than fds: the kernel filters non-inheritable handles.
     // One we've closed since fails the exec with EBADF.
     if (g_init_pkg) {
         for (size_t i = 0; i < g_init_pkg->capabilities_len; i++) {
@@ -835,7 +834,7 @@ int exec_locked(const char *path, char *const argv[], char *const envp[]) {
                 release();
                 return E2BIG;
             }
-            grants[grant_count++] = grant;
+            grants[grant_count++] = inherit_grant(grant);
         }
     }
 
@@ -848,13 +847,17 @@ int exec_locked(const char *path, char *const argv[], char *const envp[]) {
     req.exec_handle = image;
     req.interpreter = interpreter;
     req.cwd_handle = g_cwd_handle;
-    req.source = stdio[0];
-    req.sink = stdio[1];
-    req.report = stdio[2];
+    req.source = {stdio[0], GrantMode_Inherit};
+    req.sink = {stdio[1], GrantMode_Inherit};
+    req.report = {stdio[2], GrantMode_Inherit};
     req.capabilities_ptr = reinterpret_cast<uintptr_t>(grants);
     req.capabilities_len = grant_count;
-    req.args_buffer_ptr = reinterpret_cast<uintptr_t>(strings);
-    req.args_buffer_len = args_len;
+    // Split the already packed vector, preserving the original env offset.
+    const size_t first = args_len ? strlen(strings) + 1 : 0;
+    req.invocation_name_ptr = reinterpret_cast<uintptr_t>(strings);
+    req.invocation_name_len = first ? first - 1 : 0;
+    req.args_buffer_ptr = reinterpret_cast<uintptr_t>(strings + first);
+    req.args_buffer_len = args_len - first;
     req.env_buffer_ptr = reinterpret_cast<uintptr_t>(strings + args_len);
     req.env_buffer_len = env_len;
     req.startup_ptr = reinterpret_cast<uintptr_t>(&startup_blob);
@@ -870,7 +873,7 @@ int exec_locked(const char *path, char *const argv[], char *const envp[]) {
     inv.proc._0.execute.request_len = sizeof(req);
 
     SyscallResult result = sys_invoke(g_self_handle, &inv);
-    __ensure(result.error != SysError::Success); // success never returns to this image
+    __ensure(result.error != SysError_Success); // success never returns to this image
     release();
     return map_error(result.error);
 }
@@ -926,7 +929,7 @@ void restore_startup_state() {
     if (startup) {
         for (uint32_t i = 0; i < startup->finished_count && child_count < MAX_CHILDREN; i++) {
             const pid_t pid = startup->finished[i].pid;
-            children[child_count++] = {pid, HANDLE_NONE, startup->finished[i].status};
+            children[child_count++] = {pid, HandleID_NONE, startup->finished[i].status};
             if (pid >= next_finished_pid)
                 next_finished_pid = pid + 1;
         }
@@ -944,7 +947,7 @@ int signal_group(pid_t pgid, const ProcSignal *kind) {
     ensure_handles();
     groups_lock.lock();
     HandleID group = own_group();
-    int error = pgid ? find_group_locked(pgid, &group) : (group == HANDLE_NONE ? ESRCH : 0);
+    int error = pgid ? find_group_locked(pgid, &group) : (group == HandleID_NONE ? ESRCH : 0);
     if (!error && kind) {
         Invocation inv{};
         inv.tag = Invocation::Tag::Invocation_TaskGroup;
@@ -963,7 +966,7 @@ pid_t record_finished_child(int wait_status) {
         next_finished_pid = FIRST_FINISHED_PID;
     // with no room, nobody can wait for it; the vfork caller still gets a pid
     if (child_count < MAX_CHILDREN)
-        children[child_count++] = {pid, HANDLE_NONE, wait_status};
+        children[child_count++] = {pid, HandleID_NONE, wait_status};
     children_lock.unlock();
     return pid;
 }
@@ -972,7 +975,7 @@ int signal_child(pid_t pid, const ProcSignal *kind) {
     // Held across the invoke so waitpid can't close the handle underneath us.
     children_lock.lock();
     bool found = false;
-    HandleID handle = HANDLE_NONE;
+    HandleID handle = HandleID_NONE;
     for (size_t i = 0; i < child_count; i++) {
         if (children[i].pid == pid) {
             found = true;
@@ -983,7 +986,7 @@ int signal_child(pid_t pid, const ProcSignal *kind) {
 
     // a child that has already ended accepts signals and ignores them, like a zombie
     int error = found ? 0 : ESRCH;
-    if (handle != HANDLE_NONE && kind) {
+    if (handle != HandleID_NONE && kind) {
         Invocation inv{};
         inv.tag = Invocation::Tag::Invocation_Proc;
         inv.proc._0.tag = ProcOp::Tag::ProcOp_SendSignal;
@@ -1025,7 +1028,7 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
             continue;
         if (pid != -1 && pid <= 0 && children[i].pgid && children[i].pgid != pgid)
             continue;
-        if (children[i].handle == HANDLE_NONE) {
+        if (children[i].handle == HandleID_NONE) {
             // a vfork child that never became a process has already ended
             const Child finished = children[i];
             children[i] = children[--child_count];
@@ -1035,7 +1038,7 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
             *ret_pid = finished.pid;
             return 0;
         }
-        items[count++] = {children[i].handle, Signal(Signal::TERMINATED), Signal(0)};
+        items[count++] = {children[i].handle, Signal(Signal_TERMINATED.bits), Signal(0)};
     }
     children_lock.unlock();
     if (!count)
@@ -1045,7 +1048,7 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
     const int wait_error = wait_poll_handles(items, count, flags & WNOHANG, 0);
     size_t ready = count;
     for (size_t i = 0; i < count; i++) {
-        if (items[i].pending.bits & Signal::TERMINATED) {
+        if (items[i].pending.bits & Signal_TERMINATED.bits) {
             ready = i;
             break;
         }
@@ -1128,7 +1131,7 @@ int Sysdeps<SetPgid>::operator()(pid_t pid, pid_t pgid) {
     Child *child = nullptr;
     if (pid != 0 && pid != self) {
         for (size_t i = 0; i < child_count; i++) {
-            if (children[i].pid == pid && children[i].handle != HANDLE_NONE) {
+            if (children[i].pid == pid && children[i].handle != HandleID_NONE) {
                 child = &children[i];
                 process = child->handle;
                 break;

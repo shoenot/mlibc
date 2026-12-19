@@ -2,10 +2,10 @@
 #ifndef MLIBC_BUILDING_RTLD
 #include <mlibc/lock.hpp>
 #include <poll.h>
-#include "vespertine/pipeline.h"
+#include "vespertine/vespertine.h"
 
 extern "C" vespertine_status_t vespertine_byte_reader_try_item(
-        vespertine_byte_reader_t *, vespertine_packet_t **, vespertine_reader_state_t *);
+        vespertine_byte_reader_t *, vespertine_packet_t **, vespertine_reader_state *);
 extern "C" vespertine_status_t vespertine_publish_item(
         uintptr_t, const vespertine_packet_t *, uint8_t);
 #endif
@@ -147,7 +147,7 @@ int attach_owned_fd(int fd, HandleID handle, int flags) {
 static int release_description(OpenDescription *description) {
     if (description->refs == 1) {
         auto result = ::sys_close(description->handle);
-        if (result.error != SysError::Success)
+        if (result.error != SysError_Success)
             return map_error(result.error);
 
 #ifndef MLIBC_BUILDING_RTLD
@@ -220,20 +220,17 @@ void unpin_poll_fd(const PollFdState &state) {
 }
 
 // Called under the input lock, before another alias can observe the cursor.
-static int publish_cursor_state(OpenDescription &description, vespertine_reader_state_t state) {
+static int publish_cursor_state(OpenDescription &description, vespertine_reader_state state) {
     uint32_t signals = cursor_empty;
-    if (state == VESPERTINE_READER_READABLE)
+    if (state == VESPERTINE_READER_STATE_READABLE)
         signals = cursor_readable;
-    else if (state == VESPERTINE_READER_ERROR)
+    else if (state == VESPERTINE_READER_STATE_ERROR)
         signals = cursor_error;
     if (description.cursor_signals == signals)
         return 0;
 
-    Invocation inv{};
-    inv.tag = Invocation::Tag::Invocation_SetEvent;
-    inv.set_event.signals = signals;
-    auto result = sys_invoke(description.cursor_event, &inv);
-    if (result.error == SysError::Success)
+    auto result = sys_set_event(description.cursor_event, signals);
+    if (result.error == SysError_Success)
         description.cursor_signals = signals;
     return map_error(result.error);
 }
@@ -248,8 +245,8 @@ static int ensure_packet_input(OpenDescription &description) {
         Invocation inv{};
         inv.tag = Invocation::Tag::Invocation_Local;
         inv.local._0.tag = LocalOp::Tag::LocalOp_CreateEvent;
-        auto result = sys_invoke(HANDLE_LOCAL, &inv);
-        if (result.error != SysError::Success)
+        auto result = sys_invoke(HandleID_LOCAL, &inv);
+        if (result.error != SysError_Success)
             return map_error(result.error);
         description.cursor_event = result.value;
     }
@@ -262,16 +259,16 @@ int probe_poll_input(OpenDescription *description, HandleID &wake, short &events
         return error;
 
     size_t received = 0;
-    vespertine_reader_state_t state{};
+    vespertine_reader_state state{};
     auto status = vespertine_byte_reader_try(description->reader, nullptr, 0, &received, &state);
     if (int error = publish_cursor_state(*description, state))
         return error;
 
     wake = description->cursor_event;
-    retry = state == VESPERTINE_READER_RETRY;
+    retry = state == VESPERTINE_READER_STATE_RETRY;
     if (status == VESPERTINE_OK)
         events = POLLIN | POLLRDNORM;
-    else if (status == static_cast<vespertine_status_t>(SysError::WouldBlock))
+    else if (status == static_cast<vespertine_status_t>(SysError_WouldBlock))
         events = 0;
     else
         events = POLLERR;
@@ -289,7 +286,7 @@ static int read_packet_input(OpenDescription &description, bool nonblocking, Try
             if (int error = ensure_packet_input(description))
                 return error;
 
-            vespertine_reader_state_t state{};
+            vespertine_reader_state state{};
             bool consumed = false;
             auto status = try_read(description.reader, state, consumed);
             int error = map_error(static_cast<SysError>(status));
@@ -300,10 +297,10 @@ static int read_packet_input(OpenDescription &description, bool nonblocking, Try
                 return error;
 
             waits[0].handle = description.handle;
-            waits[0].signal = Signal::READABLE | Signal::PEER_CLOSED;
+            waits[0].signal.bits = Signal_READABLE.bits | Signal_PEER_CLOSED.bits;
             waits[1].handle = description.cursor_event;
-            waits[1].signal = cursor_readable | cursor_error;
-            retry = state == VESPERTINE_READER_RETRY;
+            waits[1].signal.bits = cursor_readable | cursor_error;
+            retry = state == VESPERTINE_READER_STATE_RETRY;
         }
         if (nonblocking) {
             if (!retry || retried_immediately)
@@ -606,19 +603,9 @@ int resolve_path_from(const char *path, HandleID start, AccessRights rights, Han
     if (!path || *path == '\0')
         return ENOENT;
 
-    DirectoryOp op{};
-    op.tag = DirectoryOp::Tag::DirectoryOp_Resolve;
-    op.resolve.start = start;
-    op.resolve.path_ptr = reinterpret_cast<uintptr_t>(path);
-    op.resolve.path_len = strlen(path);
-    op.resolve.rights = rights;
-
-    Invocation invocation{};
-    invocation.tag = Invocation::Tag::Invocation_Directory;
-    invocation.directory._0 = op;
-
-    SyscallResult result = ::sys_invoke(g_root_handle, &invocation);
-    if (result.error != SysError::Success)
+    SyscallResult result = ::sys_open_any(g_root_handle, start, path, strlen(path), ACCEPT_ANY,
+            rights, AccessRights{0}, rights, AccessRights{0});
+    if (result.error != SysError_Success)
         return map_error(result.error);
 
     *handle = result.value;
@@ -630,8 +617,8 @@ int create_socket_pair(HandleID *read_end, HandleID *write_end) {
     invocation.tag = Invocation::Tag::Invocation_Local;
     invocation.local._0.tag = LocalOp::Tag::LocalOp_CreateSocketPair;
 
-    SyscallResult result = ::sys_invoke(HANDLE_LOCAL, &invocation);
-    if (result.error != SysError::Success)
+    SyscallResult result = ::sys_invoke(HandleID_LOCAL, &invocation);
+    if (result.error != SysError_Success)
         return map_error(result.error);
 
     *read_end = result.value & 0xFFFFFFFFu;
@@ -650,16 +637,8 @@ int set_append(HandleID handle, bool enabled) {
 int stat_handle(HandleID handle, struct stat *statbuf) {
     FileStat native_stat{};
 
-    FileOp file_op{};
-    file_op.tag = FileOp::Tag::FileOp_Stat;
-    file_op.stat.stat_ptr = reinterpret_cast<uintptr_t>(&native_stat);
-
-    Invocation invocation{};
-    invocation.tag = Invocation::Tag::Invocation_File;
-    invocation.file._0 = file_op;
-
-    SyscallResult result = ::sys_invoke(handle, &invocation);
-    if (result.error != SysError::Success)
+    SyscallResult result = ::sys_describe(handle, View_Stat, &native_stat, sizeof(native_stat));
+    if (result.error != SysError_Success)
         return map_error(result.error);
 
     memset(statbuf, 0, sizeof(*statbuf));
@@ -682,13 +661,13 @@ int stat_handle(HandleID handle, struct stat *statbuf) {
 
     if ((statbuf->st_mode & S_IFMT) == 0) {
         switch (static_cast<ObjectType>(native_stat.object_type)) {
-            case ObjectType::Directory:
+            case ObjectType_Directory:
                 statbuf->st_mode |= S_IFDIR;
                 break;
-            case ObjectType::File:
+            case ObjectType_File:
                 statbuf->st_mode |= S_IFREG;
                 break;
-            case ObjectType::Device:
+            case ObjectType_Device:
                 statbuf->st_mode |= S_IFCHR;
                 break;
             default:
@@ -704,18 +683,8 @@ int read_exact_handle(HandleID handle, void *buffer, size_t size, bool *eof) {
     size_t total = 0;
 
     while (total < size) {
-        FileOp file_op{};
-        file_op.tag = FileOp::Tag::FileOp_Read;
-        file_op.read.offset = static_cast<uintptr_t>(-1);
-        file_op.read.buffer_ptr = reinterpret_cast<uintptr_t>(buffer) + total;
-        file_op.read.len = size - total;
-
-        Invocation invocation{};
-        invocation.tag = Invocation::Tag::Invocation_File;
-        invocation.file._0 = file_op;
-
-        SyscallResult result = ::sys_invoke(handle, &invocation);
-        if (result.error != SysError::Success)
+        SyscallResult result = ::sys_read(handle, CURSOR, static_cast<char *>(buffer) + total, size - total);
+        if (result.error != SysError_Success)
             return map_error(result.error);
         if (result.value == 0) {
             *eof = total == 0;
@@ -771,8 +740,8 @@ int Sysdeps<Pipe>::operator()(int *fds, int flags) {
     Invocation invocation{};
     invocation.tag = Invocation::Tag::Invocation_Local;
     invocation.local._0.tag = LocalOp::Tag::LocalOp_CreatePacketPipe;
-    SyscallResult result = ::sys_invoke(HANDLE_LOCAL, &invocation);
-    if (result.error != SysError::Success)
+    SyscallResult result = ::sys_invoke(HandleID_LOCAL, &invocation);
+    if (result.error != SysError_Success)
         return map_error(result.error);
 
     const HandleID read_end = result.value & 0xFFFFFFFFu;

@@ -7,8 +7,8 @@ int local_monotonic_ns(size_t *now) {
     Invocation inv{};
     inv.tag = Invocation::Tag::Invocation_Local;
     inv.local._0.tag = LocalOp::Tag::LocalOp_GetMonotonicTime;
-    SyscallResult res = sys_invoke(HANDLE_LOCAL, &inv);
-    if (res.error != SysError::Success)
+    SyscallResult res = sys_invoke(HandleID_LOCAL, &inv);
+    if (res.error != SysError_Success)
         return map_error(res.error);
     *now = res.value;
     return 0;
@@ -24,8 +24,8 @@ int Sysdeps<ClockGet>::operator()(int clock, time_t *secs, long *nanos) {
             inv.local._0.tag = LocalOp::Tag::LocalOp_GetRealTime;
             inv.local._0.get_real_time = {reinterpret_cast<uintptr_t>(&s), reinterpret_cast<uintptr_t>(&ns)};
 
-            SyscallResult res = sys_invoke(HANDLE_LOCAL, &inv);
-            if (res.error != SysError::Success)
+            SyscallResult res = sys_invoke(HandleID_LOCAL, &inv);
+            if (res.error != SysError_Success)
                 return map_error(res.error);
             *secs = static_cast<time_t>(s);
             *nanos = static_cast<long>(ns);
@@ -58,8 +58,8 @@ int Sysdeps<Sleep>::operator()(clockid_t clock, time_t *secs, long *nanos) {
     inv.local._0.tag = LocalOp::Tag::LocalOp_Sleep;
     inv.local._0.sleep.ns = static_cast<uintptr_t>(*secs) * 1000000000 + static_cast<uintptr_t>(*nanos);
 
-    SyscallResult res = sys_invoke(HANDLE_LOCAL, &inv);
-    if (res.error != SysError::Success)
+    SyscallResult res = sys_invoke(HandleID_LOCAL, &inv);
+    if (res.error != SysError_Success)
         return map_error(res.error);
     // Sleeps are not interrupted by signals, so nothing remains.
     *secs = 0;
