@@ -45,6 +45,7 @@ int map_error(SysError err) {
         case SysError_TypeMismatch:            return EINVAL;
         case SysError_TextBusy:                return ETXTBSY;
         case SysError_NotExecutable:           return ENOEXEC;
+        case SysError_ResourceBusy:            return EBUSY;
         default:                                return EIO;
     }
 }

@@ -31,24 +31,18 @@ static int allocate_vmo(size_t size, HandleID *out) {
     }
 }
 
-static constexpr uintptr_t VM_FLAG_WRITE = 1 << 0;
-static constexpr uintptr_t VM_FLAG_EXEC  = 1 << 1;
-static constexpr uintptr_t VM_FLAG_USER  = 1 << 2;
-static constexpr uintptr_t VM_FLAG_NO_ACCESS = 1 << 7;
-
-static uintptr_t convert_prot(int prot) {
-    uintptr_t vm_flags = VM_FLAG_USER;
-
+static VmFlags convert_prot(int prot) {
     if (prot == PROT_NONE)
-        return vm_flags | VM_FLAG_NO_ACCESS;
+        return VmFlags_GUARD;
 
+    VmFlags flags{0};
     if (prot & PROT_WRITE)
-        vm_flags |= VM_FLAG_WRITE;
+        flags |= VmFlags_WRITE;
 
     if (prot & PROT_EXEC)
-        vm_flags |= VM_FLAG_EXEC;
+        flags |= VmFlags_EXECUTE;
 
-    return vm_flags;
+    return flags;
 }
 
 static int map_vmo(

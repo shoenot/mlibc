@@ -175,6 +175,8 @@ constexpr static const uint8_t NAMESPACE_BINDING_DIRECTORY = 4;
 
 constexpr static const uintptr_t STARTUP_MAX = 4096;
 
+constexpr static const uintptr_t DEVICE_NODE_PROPERTIES = 12;
+
 enum ProcSignal {
   ProcSignal_Kill = 1,
   ProcSignal_Interrupt = 2,
@@ -192,6 +194,7 @@ enum View : uint32_t {
   View_TaskGroup = 3,
   View_DiskUsage = 4,
   View_System = 5,
+  View_Device = 6,
 };
 
 enum PathOp : uint8_t {
@@ -204,6 +207,17 @@ enum PathOp : uint8_t {
 enum ThreadOp {
   ThreadOp_Join,
   ThreadOp_GetID,
+};
+
+enum DeviceCache : uint32_t {
+  DeviceCache_Uncached = 0,
+  DeviceCache_WriteCombining = 1,
+};
+
+enum DmaDirection : uint32_t {
+  DmaDirection_ToDevice = 0,
+  DmaDirection_FromDevice = 1,
+  DmaDirection_Bidirectional = 2,
 };
 
 enum GrantMode : uint8_t {
@@ -303,6 +317,7 @@ enum SysError : uintptr_t {
   SysError_TextBusy = 40,
   SysError_UnknownSyscall = 41,
   SysError_NotExecutable = 42,
+  SysError_ResourceBusy = 43,
   SysError_ThreadSpawnFail = 50,
 };
 
@@ -668,6 +683,48 @@ struct FileOp {
   };
 };
 
+struct VmFlags {
+  uintptr_t bits;
+
+  constexpr explicit operator bool() const {
+    return !!bits;
+  }
+  constexpr VmFlags operator~() const {
+    return VmFlags { static_cast<decltype(bits)>(~bits) };
+  }
+  constexpr VmFlags operator|(const VmFlags& other) const {
+    return VmFlags { static_cast<decltype(bits)>(this->bits | other.bits) };
+  }
+  VmFlags& operator|=(const VmFlags& other) {
+    *this = (*this | other);
+    return *this;
+  }
+  constexpr VmFlags operator&(const VmFlags& other) const {
+    return VmFlags { static_cast<decltype(bits)>(this->bits & other.bits) };
+  }
+  VmFlags& operator&=(const VmFlags& other) {
+    *this = (*this & other);
+    return *this;
+  }
+  constexpr VmFlags operator^(const VmFlags& other) const {
+    return VmFlags { static_cast<decltype(bits)>(this->bits ^ other.bits) };
+  }
+  VmFlags& operator^=(const VmFlags& other) {
+    *this = (*this ^ other);
+    return *this;
+  }
+};
+constexpr static const VmFlags VmFlags_WRITE = VmFlags{
+  /* .bits = */ (uintptr_t)(1 << 0)
+};
+constexpr static const VmFlags VmFlags_EXECUTE = VmFlags{
+  /* .bits = */ (uintptr_t)(1 << 1)
+};
+/// any access faults. cannot be combined with WRITE or EXECUTE
+constexpr static const VmFlags VmFlags_GUARD = VmFlags{
+  /* .bits = */ (uintptr_t)(1 << 7)
+};
+
 struct VmoOp {
   enum Tag {
     VmoOp_Clone,
@@ -682,7 +739,7 @@ struct VmoOp {
   struct VmoOp_MapIntoProc_Body {
     uintptr_t vaddr;
     uintptr_t len;
-    uintptr_t vm_flags;
+    VmFlags vm_flags;
   };
 
   Tag tag;
@@ -739,7 +796,7 @@ struct ProcOp {
   struct ProcOp_Mprotect_Body {
     uintptr_t vaddr;
     uintptr_t len;
-    uintptr_t prot;
+    VmFlags prot;
   };
 
   struct ProcOp_SendSignal_Body {
@@ -838,6 +895,7 @@ struct MemPoolOp {
     MemPoolOp_RequestExpansion,
     MemPoolOp_CreateIoQueue,
     MemPoolOp_CreatePort,
+    MemPoolOp_AllocateContiguousVmo,
   };
 
   struct MemPoolOp_AllocateVmo_Body {
@@ -860,6 +918,10 @@ struct MemPoolOp {
     uintptr_t capacity;
   };
 
+  struct MemPoolOp_AllocateContiguousVmo_Body {
+    uintptr_t size;
+  };
+
   Tag tag;
   union {
     MemPoolOp_AllocateVmo_Body allocate_vmo;
@@ -867,6 +929,7 @@ struct MemPoolOp {
     MemPoolOp_RequestExpansion_Body request_expansion;
     MemPoolOp_CreateIoQueue_Body create_io_queue;
     MemPoolOp_CreatePort_Body create_port;
+    MemPoolOp_AllocateContiguousVmo_Body allocate_contiguous_vmo;
   };
 };
 
@@ -1072,6 +1135,101 @@ struct PortOp {
   };
 };
 
+using DeviceNodeId = uint64_t;
+
+struct DeviceInventoryOp {
+  enum Tag {
+    /// this is exclusive, can't acquire while another Device for the node is live, or if the kernel owns it
+    DeviceInventoryOp_Acquire,
+  };
+
+  struct DeviceInventoryOp_Acquire_Body {
+    DeviceNodeId node;
+  };
+
+  Tag tag;
+  union {
+    DeviceInventoryOp_Acquire_Body acquire;
+  };
+};
+
+struct InterruptAffinity {
+  enum Tag : uint32_t {
+    InterruptAffinity_Any,
+    InterruptAffinity_Core,
+  };
+
+  struct InterruptAffinity_Core_Body {
+    uint32_t _0;
+  };
+
+  Tag tag;
+  union {
+    InterruptAffinity_Core_Body core;
+  };
+};
+
+struct InterruptConfig {
+  enum Tag : uint32_t {
+    InterruptConfig_Msix,
+    InterruptConfig_Msi,
+  };
+
+  struct InterruptConfig_Msi_Body {
+    uint32_t vectors;
+    InterruptAffinity affinity;
+  };
+
+  Tag tag;
+  union {
+    InterruptConfig_Msi_Body msi;
+  };
+};
+
+struct DeviceOp {
+  enum Tag {
+    DeviceOp_SetBusMaster,
+    DeviceOp_MapResource,
+    DeviceOp_CreateInterrupt,
+    DeviceOp_ConfigureInterrupts,
+    DeviceOp_MapDma,
+  };
+
+  struct DeviceOp_SetBusMaster_Body {
+    bool enabled;
+  };
+
+  struct DeviceOp_MapResource_Body {
+    uint32_t index;
+    DeviceCache cache;
+  };
+
+  struct DeviceOp_CreateInterrupt_Body {
+    uint32_t index;
+    InterruptAffinity affinity;
+  };
+
+  struct DeviceOp_ConfigureInterrupts_Body {
+    InterruptConfig config;
+  };
+
+  struct DeviceOp_MapDma_Body {
+    HandleID vmo;
+    uintptr_t offset;
+    uintptr_t len;
+    DmaDirection direction;
+  };
+
+  Tag tag;
+  union {
+    DeviceOp_SetBusMaster_Body set_bus_master;
+    DeviceOp_MapResource_Body map_resource;
+    DeviceOp_CreateInterrupt_Body create_interrupt;
+    DeviceOp_ConfigureInterrupts_Body configure_interrupts;
+    DeviceOp_MapDma_Body map_dma;
+  };
+};
+
 struct Invocation {
   enum Tag : uint32_t {
     Invocation_Wait,
@@ -1103,6 +1261,8 @@ struct Invocation {
     Invocation_TaskGroup,
     Invocation_VolumeInventory,
     Invocation_Port,
+    Invocation_DeviceInventory,
+    Invocation_Device,
   };
 
   struct Invocation_Wait_Body {
@@ -1210,6 +1370,14 @@ struct Invocation {
     PortOp _0;
   };
 
+  struct Invocation_DeviceInventory_Body {
+    DeviceInventoryOp _0;
+  };
+
+  struct Invocation_Device_Body {
+    DeviceOp _0;
+  };
+
   Tag tag;
   union {
     Invocation_Wait_Body wait;
@@ -1236,6 +1404,8 @@ struct Invocation {
     Invocation_TaskGroup_Body task_group;
     Invocation_VolumeInventory_Body volume_inventory;
     Invocation_Port_Body port;
+    Invocation_DeviceInventory_Body device_inventory;
+    Invocation_Device_Body device;
   };
 };
 
@@ -1518,6 +1688,8 @@ constexpr static const CapabilityID CAP_NULL = 8205;
 constexpr static const CapabilityID CAP_RANDOM = 8206;
 
 constexpr static const CapabilityID CAP_BOOT_VOLUME_INVENTORY = 8207;
+
+constexpr static const CapabilityID CAP_BOOT_DEVICE_INVENTORY = 8208;
 
 constexpr static const CapabilityID CAP_LAUNCHER_CONNECT = 8448;
 
