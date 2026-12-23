@@ -1303,7 +1303,8 @@ struct Invocation {
   };
 
   struct Invocation_SetEvent_Body {
-    Signal signals;
+    Signal set;
+    Signal clear;
   };
 
   struct Invocation_Local_Body {
@@ -1697,11 +1698,15 @@ constexpr static const CapabilityID CAP_VREG_CONNECT = 8449;
 
 constexpr static const CapabilityID CAP_AUTH_CONNECT = 8450;
 
+constexpr static const CapabilityID CAP_LINK_CONNECT = 8451;
+
 constexpr static const CapabilityID CAP_APP_TERM_REQUEST = 12288;
 
 constexpr static const CapabilityID CAP_APP_TERM_REPLY = 12289;
 
 constexpr static const CapabilityID CAP_TERM_CONNECT = 12290;
+
+constexpr static const CapabilityID CAP_DRIVER_DEVICE = 16384;
 
 constexpr static const CapabilityID CAP_BOOT_SYSINFO_BROKER = 32771;
 

@@ -64,10 +64,12 @@ inline SyscallResult sys_wait(HandleID handle, uint32_t signals) {
     return sys_invoke(handle, &inv);
 }
 
+// Replaces the whole state. The kernel applies clear before set.
 inline SyscallResult sys_set_event(HandleID handle, uint32_t signals) {
     Invocation inv{};
     inv.tag = Invocation::Invocation_SetEvent;
-    inv.set_event.signals.bits = signals;
+    inv.set_event.set.bits = signals;
+    inv.set_event.clear.bits = Signal_USER_0.bits | Signal_USER_1.bits | Signal_USER_2.bits;
     return sys_invoke(handle, &inv);
 }
 
