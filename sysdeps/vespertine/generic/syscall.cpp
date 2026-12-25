@@ -63,20 +63,23 @@ SyscallResult sys_thread_yield() {
 
 SyscallResult sys_futex_wait(uintptr_t addr, uint32_t expected) {
     size_t ret;
-    size_t payload;
+    size_t payload = NO_DEADLINE;
+
     asm volatile(
         "mov $4, %%rax\n\t"
         "syscall"
-        : "=a"(ret), "=d"(payload)
+        : "=a"(ret), "+d"(payload)
         : "D"(addr), "S"(expected)
         : "rcx", "r11", "memory"
     );
+
     return {0, static_cast<SysError>(ret)};
 }
 
 SyscallResult sys_futex_wake(uintptr_t addr, size_t count) {
     size_t ret;
     size_t payload;
+
     asm volatile(
         "mov $5, %%rax\n\t"
         "syscall"
@@ -84,7 +87,11 @@ SyscallResult sys_futex_wake(uintptr_t addr, size_t count) {
         : "D"(addr), "S"(count)
         : "rcx", "r11", "memory"
     );
-    return {0, static_cast<SysError>(ret)};
+
+    return {
+        ret == 0 ? payload : 0,
+        static_cast<SysError>(ret)
+    };
 }
 
 } // extern "C"

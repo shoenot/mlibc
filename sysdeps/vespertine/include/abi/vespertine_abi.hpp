@@ -128,6 +128,8 @@ constexpr static const uint32_t PROC_FAULT_GENERAL_PROTECTION = 2;
 
 constexpr static const uint32_t PROC_FAULT_INVALID_OPCODE = 3;
 
+constexpr static const uint32_t PROC_FAULT_GUARD_PAGE = 4;
+
 constexpr static const uint64_t STAT_DEVICE_INITRD = 0;
 
 constexpr static const uint64_t STAT_DEVICE_EXT2 = 1;
@@ -154,6 +156,8 @@ constexpr static const uintptr_t MAX_LOG_PAYLOAD_BYTES = (1 + MAX_LOG_MESSAGE_BY
 constexpr static const uintptr_t SYSINFO_SNAPSHOT_SIZE = 376;
 
 constexpr static const uintptr_t PROC_NAME_LEN_MAX = 128;
+
+constexpr static const uintptr_t THREAD_NAME_LEN_MAX = 128;
 
 constexpr static const uintptr_t SPAWN_ARGS_MAX = ((2 * 1024) * 1024);
 
@@ -318,6 +322,9 @@ enum SysError : uintptr_t {
   SysError_UnknownSyscall = 41,
   SysError_NotExecutable = 42,
   SysError_ResourceBusy = 43,
+  SysError_Interrupted = 44,
+  SysError_TimedOut = 45,
+  SysError_AlreadyExists = 46,
   SysError_ThreadSpawnFail = 50,
 };
 
@@ -457,6 +464,9 @@ struct LocalOp {
     LocalOp_GetRandom,
     LocalOp_CreateTaskGroup,
     LocalOp_WaitMany,
+    LocalOp_GetCpuCount,
+    LocalOp_GetThreadID,
+    LocalOp_SetThreadName,
   };
 
   struct LocalOp_CreatePortal_Body {
@@ -484,6 +494,11 @@ struct LocalOp {
     uint64_t deadline_ns;
   };
 
+  struct LocalOp_SetThreadName_Body {
+    uintptr_t name_ptr;
+    uintptr_t name_len;
+  };
+
   Tag tag;
   union {
     LocalOp_CreatePortal_Body create_portal;
@@ -491,6 +506,7 @@ struct LocalOp {
     LocalOp_Sleep_Body sleep;
     LocalOp_GetRandom_Body get_random;
     LocalOp_WaitMany_Body wait_many;
+    LocalOp_SetThreadName_Body set_thread_name;
   };
 };
 
@@ -1699,6 +1715,8 @@ constexpr static const CapabilityID CAP_VREG_CONNECT = 8449;
 constexpr static const CapabilityID CAP_AUTH_CONNECT = 8450;
 
 constexpr static const CapabilityID CAP_LINK_CONNECT = 8451;
+
+constexpr static const CapabilityID CAP_NETWORK_CONNECT = 8452;
 
 constexpr static const CapabilityID CAP_APP_TERM_REQUEST = 12288;
 
