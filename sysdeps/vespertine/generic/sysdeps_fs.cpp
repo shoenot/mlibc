@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <sys/statvfs.h>
 #include <sys/uio.h>
+#include <sys/file.h>
 #include <limits.h>
 
 namespace mlibc {
@@ -68,9 +69,8 @@ static int edit_path(HandleID start, const char *path, PathOp edit, HandleID *cr
 
     SyscallResult result = ::sys_invoke(g_root_handle, &inv);
     if (result.error != SysError_Success) {
-        // The filesystem reports an existing name as InvalidArgument.
         const bool creating = edit == PathOp_CreateFile || edit == PathOp_CreateDirectory;
-        return creating && result.error == SysError_InvalidArgument ? EEXIST : map_error(result.error);
+        return creating && result.error == SysError_AlreadyExists ? EEXIST : map_error(result.error);
     }
 
     if (created)
@@ -1072,6 +1072,30 @@ static int file_at(int fd, bool writing, uintptr_t buffer, size_t count, off_t o
 
 int Sysdeps<Pread>::operator()(int fd, void *buf, size_t n, off_t off, ssize_t *bytes_read) {
     return file_at(fd, false, reinterpret_cast<uintptr_t>(buf), n, off, bytes_read);
+}
+
+int Sysdeps<Flock>::operator()(int fd, int options) {
+    ensure_handles();
+    HandleID handle;
+    if (int error = fd_handle(fd, &handle))
+        return error;
+
+    Invocation inv{};
+    inv.tag = Invocation::Tag::Invocation_File;
+    const int operation = options & ~LOCK_NB;
+    switch (operation) {
+        case LOCK_SH:
+        case LOCK_EX:
+            inv.file._0.tag = FileOp::Tag::FileOp_Lock;
+            inv.file._0.lock = {operation == LOCK_EX, !(options & LOCK_NB)};
+            break;
+        case LOCK_UN:
+            inv.file._0.tag = FileOp::Tag::FileOp_Unlock;
+            break;
+        default:
+            return EINVAL;
+    }
+    return map_error(::sys_invoke(handle, &inv).error);
 }
 
 int Sysdeps<Pwrite>::operator()(int fd, const void *buf, size_t n, off_t off, ssize_t *bytes_written) {

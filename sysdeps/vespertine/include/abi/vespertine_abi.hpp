@@ -130,6 +130,8 @@ constexpr static const uint32_t PROC_FAULT_INVALID_OPCODE = 3;
 
 constexpr static const uint32_t PROC_FAULT_GUARD_PAGE = 4;
 
+
+
 constexpr static const uint64_t STAT_DEVICE_INITRD = 0;
 
 constexpr static const uint64_t STAT_DEVICE_EXT2 = 1;
@@ -467,6 +469,7 @@ struct LocalOp {
     LocalOp_GetCpuCount,
     LocalOp_GetThreadID,
     LocalOp_SetThreadName,
+    LocalOp_ReplaceHandle,
   };
 
   struct LocalOp_CreatePortal_Body {
@@ -499,6 +502,11 @@ struct LocalOp {
     uintptr_t name_len;
   };
 
+  struct LocalOp_ReplaceHandle_Body {
+    HandleID target;
+    HandleID source;
+  };
+
   Tag tag;
   union {
     LocalOp_CreatePortal_Body create_portal;
@@ -507,6 +515,7 @@ struct LocalOp {
     LocalOp_GetRandom_Body get_random;
     LocalOp_WaitMany_Body wait_many;
     LocalOp_SetThreadName_Body set_thread_name;
+    LocalOp_ReplaceHandle_Body replace_handle;
   };
 };
 
@@ -525,6 +534,9 @@ struct DirectoryOp {
     DirectoryOp_ViewPath,
     /// directory rights for dirs, rights + available optional otherwise
     DirectoryOp_OpenAny,
+    DirectoryOp_RenamePathNew,
+    /// gives a file a second name
+    DirectoryOp_LinkPath,
   };
 
   struct DirectoryOp_Link_Body {
@@ -605,6 +617,22 @@ struct DirectoryOp {
     AccessRights directory_descendants;
   };
 
+  struct DirectoryOp_RenamePathNew_Body {
+    HandleID start;
+    uintptr_t from_ptr;
+    uintptr_t from_len;
+    uintptr_t to_ptr;
+    uintptr_t to_len;
+  };
+
+  struct DirectoryOp_LinkPath_Body {
+    HandleID start;
+    uintptr_t from_ptr;
+    uintptr_t from_len;
+    uintptr_t to_ptr;
+    uintptr_t to_len;
+  };
+
   Tag tag;
   union {
     DirectoryOp_Link_Body link;
@@ -619,6 +647,8 @@ struct DirectoryOp {
     DirectoryOp_RenamePath_Body rename_path;
     DirectoryOp_ViewPath_Body view_path;
     DirectoryOp_OpenAny_Body open_any;
+    DirectoryOp_RenamePathNew_Body rename_path_new;
+    DirectoryOp_LinkPath_Body link_path;
   };
 };
 
@@ -637,6 +667,8 @@ struct FileOp {
     FileOp_ChangeOwner,
     FileOp_SetAppend,
     FileOp_SetTimes,
+    FileOp_Lock,
+    FileOp_Unlock,
   };
 
   struct FileOp_Seek_Body {
@@ -686,6 +718,11 @@ struct FileOp {
     int64_t modified_time_ns;
   };
 
+  struct FileOp_Lock_Body {
+    bool exclusive;
+    bool wait;
+  };
+
   Tag tag;
   union {
     FileOp_Seek_Body seek;
@@ -696,6 +733,7 @@ struct FileOp {
     FileOp_ChangeOwner_Body change_owner;
     FileOp_SetAppend_Body set_append;
     FileOp_SetTimes_Body set_times;
+    FileOp_Lock_Body lock;
   };
 };
 

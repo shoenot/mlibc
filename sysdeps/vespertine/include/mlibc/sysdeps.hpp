@@ -45,6 +45,7 @@ struct VespertineSysdepTags :
     Symlinkat,
     Link,
     Linkat,
+    Flock,
     Stat,
     Access,
     Faccessat,
